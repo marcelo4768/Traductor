@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 /// Proveedores compatibles con la API de chat completions (OpenAI-compatible).
@@ -31,21 +32,26 @@ impl ProviderKind {
         }
     }
 
+    fn env_var_name(self) -> Option<&'static str> {
+        match self {
+            ProviderKind::Groq => Some("GROQ_API_KEY"),
+            ProviderKind::Nvidia => Some("NVIDIA_API_KEY"),
+            ProviderKind::OpenRouter => Some("OPENROUTER_API_KEY"),
+            ProviderKind::Argoss => None,
+        }
+    }
+
     fn defaults(self) -> (&'static str, &'static str, bool) {
         match self {
-            ProviderKind::Groq => (
-                "llama-3.3-70b-versatile",
-                "https://api.groq.com/openai/v1",
-                true,
-            ),
+            ProviderKind::Groq => ("llama-3.3-70b-versatile", "https://groq.com", true),
             ProviderKind::Nvidia => (
-                "meta/llama-3.3-70b-instruct",
-                "https://integrate.api.nvidia.com/v1",
+                "meta/llama-4-maverick-17b-128e-instruct",
+                "https://nvidia.com",
                 true,
             ),
             ProviderKind::OpenRouter => (
-                "meta-llama/llama-3.3-70b-instruct",
-                "https://openrouter.ai/api/v1",
+                "meta-llama/llama-3.3-70b-instruct:free",
+                "https://openrouter.ai",
                 true,
             ),
             ProviderKind::Argoss => ("", "", false),
@@ -53,8 +59,6 @@ impl ProviderKind {
     }
 }
 
-/// Campos opcionales para que el usuario pueda especificar sólo lo que quiera
-/// sobrescribir en `config.toml`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProviderOverrides {
@@ -72,6 +76,7 @@ pub struct Config {
     pub groq: ProviderOverrides,
     pub nvidia: ProviderOverrides,
     pub openrouter: ProviderOverrides,
+    #[serde(alias = "argos")]
     pub argoss: ProviderOverrides,
 }
 
@@ -82,7 +87,6 @@ impl Default for Config {
                 ProviderKind::Groq.as_str().into(),
                 ProviderKind::Nvidia.as_str().into(),
                 ProviderKind::OpenRouter.as_str().into(),
-                ProviderKind::Argoss.as_str().into(),
             ],
             system_prompt: None,
             groq: ProviderOverrides::default(),
@@ -102,7 +106,7 @@ pub struct ResolvedProvider {
 }
 
 fn clean_key(key: &str) -> String {
-    let key = key.trim();
+    let key = key.trim().trim_matches('"').trim_matches('\'');
     if key.is_empty()
         || key.starts_with("TU_")
         || key.starts_with("YOUR_")
@@ -114,6 +118,41 @@ fn clean_key(key: &str) -> String {
     } else {
         key.to_string()
     }
+}
+
+/// Lee variables clave=valor desde `.env.local` (junto al ejecutable o en el directorio actual)
+fn load_env_local() -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let mut candidates = Vec::new();
+
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join(".env.local"));
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join(".env.local"));
+    }
+
+    for path in candidates {
+        if let Ok(content) = std::fs::read_to_string(&path) {
+            for line in content.lines() {
+                let line = line.trim();
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                if let Some((k, v)) = line.split_once('=') {
+                    let key = k.trim().to_string();
+                    let val = v.trim().trim_matches('"').trim_matches('\'').to_string();
+                    if !val.is_empty() {
+                        map.insert(key, val);
+                    }
+                }
+            }
+            break;
+        }
+    }
+    map
 }
 
 impl Config {
@@ -128,7 +167,9 @@ impl Config {
 
     /// Devuelve los proveedores habilitados y listos para usar, en orden de fallback.
     pub fn active_providers(&self) -> Vec<ResolvedProvider> {
+        let env_local = load_env_local();
         let mut out = Vec::new();
+
         for name in &self.providers {
             let Some(kind) = ProviderKind::from_name(name) else {
                 eprintln!(
@@ -147,10 +188,20 @@ impl Config {
             }
 
             let (model, base_url, needs_key) = kind.defaults();
-            let api_key = clean_key(ov.api_key.as_deref().unwrap_or(""));
+
+            // 1. Busca en config.toml -> 2. Busca en .env.local -> 3. Busca en variables del sistema
+            let mut api_key = clean_key(ov.api_key.as_deref().unwrap_or(""));
+            if api_key.is_empty() {
+                if let Some(var_name) = kind.env_var_name() {
+                    if let Some(val) = env_local.get(var_name) {
+                        api_key = clean_key(val);
+                    } else if let Ok(val) = std::env::var(var_name) {
+                        api_key = clean_key(&val);
+                    }
+                }
+            }
+
             if needs_key && api_key.is_empty() {
-                // Si el proveedor necesita clave y no hay, saltamos a siguiente.
-                // Para Argoss, needs_key es false, así que siempre entra aquí.
                 continue;
             }
 
@@ -171,8 +222,6 @@ impl Config {
     }
 }
 
-/// Busca `config.toml` junto al ejecutable, en el directorio de trabajo o en
-/// la carpeta de configuración del usuario.
 pub fn config_path() -> PathBuf {
     let mut candidates = Vec::new();
 
