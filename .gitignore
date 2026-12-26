@@ -1,0 +1,3 @@
+# Ignorar archivo de configuración con claves API
+config.tomltarget/
+target/

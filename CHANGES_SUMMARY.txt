@@ -1,0 +1,8 @@
+Cambios implementados: cambio de Ollama local a proveedores en la nube con Argos Translate como fallback offline.
+
+1. config.toml: cadena de fallback groq → nvidia → openrouter → argos; Ollama removida
+2. src/config.rs: ProviderKind::Ollama removida, ProviderKind::Argoss agregada; needs_key(Argoss)=false
+3. src/providers.rs: esqueleto Argos con translate_argos_offline(), detect_lang(), run_argos_clie(); stream_completion() verifica Argoss y salta al fallback
+4. src/translation.rs: tests actualizados sin referencias a Ollama
+
+Verificación: cargo check, cargo build --offline, cargo test --offline todos pasan.

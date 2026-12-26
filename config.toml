@@ -1,0 +1,28 @@
+# Configuración de proveedores IA con fallback automático.
+# Se prueban en el orden indicado; si uno falla o no tiene clave, se usa el siguiente.
+providers = ["groq", "nvidia", "openrouter", "argos"]
+
+# Opcional: sobrescribe el prompt del sistema (por defecto es el estricto ES <-> IN).
+# system_prompt = "..."
+
+[groq]
+enabled = true
+api_key = ""
+model = "llama-3.3-70b-versatile"
+base_url = "https://api.groq.com/openai/v1"
+
+[nvidia]
+enabled = true
+api_key = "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"
+model = "meta/llama-3.3-70b-instruct"
+base_url = "https://integrate.api.nvidia.com/v1"
+
+[openrouter]
+enabled = true
+api_key = ""
+model = "qwen/qwen-2.5-72b-instruct:free"
+base_url = "https://openrouter.ai/api/v1"
+
+[argos]
+enabled = true
+# Sin model ni base_url: es un proveedor "falso" que dispara el fallback offline.
