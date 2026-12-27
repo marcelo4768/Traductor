@@ -1,4 +1,28 @@
-# Ignorar archivo de configuración con claves API
-config.tomltarget/
+# Archivos de configuración local con posibles claves API
+config.toml
+config.json
+
+# Artefactos de compilación y binarios
 target/
-.env.local
+
+# Variables de entorno y secretos
+.env
+.env.*
+!.env.example
+secrets.toml
+secrets.json
+credentials.json
+*.secret
+
+# Claves privadas y certificados
+*.pem
+*.key
+*.p12
+*.pfx
+*.pkcs12
+*.jks
+*.keystore
+id_rsa
+id_rsa.*
+id_ed25519
+id_ed25519.*

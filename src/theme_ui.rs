@@ -9,9 +9,13 @@ pub const BG_GENERAL: Color = Color::from_rgb(0x1a as f32 / 255.0, 0x1e as f32 /
 pub const BORDER_SUBTLE: Color = Color::from_rgb(0x2c as f32 / 255.0, 0x33 as f32 / 255.0, 0x3f as f32 / 255.0);
 pub const BORDER_SELECTED: Color = Color::from_rgb(0x8a as f32 / 255.0, 0x8f as f32 / 255.0, 0x98 as f32 / 255.0);
 
+pub const BUBBLE_BORDER: Color = BORDER_SUBTLE;
+pub const BUBBLE_FOCUS: Color = Color::WHITE;
+
 pub const TEXT_PRIMARY: Color = Color::from_rgb(0x8a as f32 / 255.0, 0x8f as f32 / 255.0, 0x98 as f32 / 255.0);
 pub const TEXT_SECONDARY: Color = Color::from_rgb(0x9a as f32 / 255.0, 0xa3 as f32 / 255.0, 0xb2 as f32 / 255.0);
 pub const TEXT_HINT: Color = Color { a: 0.55, ..TEXT_PRIMARY };
+pub const ERROR_COLOR: Color = Color::from_rgb(0.95, 0.45, 0.45);
 
 pub fn root_container(_theme: &Theme) -> container::Style {
     container::Style {
@@ -113,6 +117,87 @@ pub fn context_menu_item_button(_theme: &Theme, status: button::Status) -> butto
     }
 }
 
+pub fn settings_editor_style(
+    masked: bool,
+    _theme: &Theme,
+    status: text_editor::Status,
+) -> text_editor::Style {
+    let focused = matches!(status, text_editor::Status::Focused { .. });
+    text_editor::Style {
+        background: Background::Color(Color::TRANSPARENT),
+        border: Border {
+            radius: 12.0.into(),
+            width: 1.0,
+            color: if focused { BUBBLE_FOCUS } else { BUBBLE_BORDER },
+        },
+        placeholder: TEXT_SECONDARY,
+        value: if masked {
+            Color::TRANSPARENT
+        } else {
+            TEXT_PRIMARY
+        },
+        selection: if masked {
+            Color::TRANSPARENT
+        } else {
+            Color {
+                a: 0.35,
+                ..BORDER_SELECTED
+            }
+        },
+    }
+}
+
+pub fn option_button(selected: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme, status| {
+        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        button::Style {
+            background: Some(Background::Color(Color::TRANSPARENT)),
+            text_color: if selected || hovered {
+                Color::WHITE
+            } else {
+                TEXT_PRIMARY
+            },
+            border: Border {
+                radius: 10.0.into(),
+                width: 1.0,
+                color: if selected || hovered {
+                    BUBBLE_FOCUS
+                } else {
+                    BUBBLE_BORDER
+                },
+            },
+            ..Default::default()
+        }
+    }
+}
+
+pub fn bubble_button(_theme: &Theme, status: button::Status) -> button::Style {
+    let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+    button::Style {
+        background: Some(Background::Color(Color::TRANSPARENT)),
+        text_color: if hovered { Color::WHITE } else { TEXT_PRIMARY },
+        border: Border {
+            radius: 10.0.into(),
+            width: 1.0,
+            color: if hovered { BUBBLE_FOCUS } else { BUBBLE_BORDER },
+        },
+        ..Default::default()
+    }
+}
+
+pub fn bubble_container(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(Color::TRANSPARENT)),
+        text_color: Some(TEXT_PRIMARY),
+        border: Border {
+            radius: 14.0.into(),
+            width: 1.0,
+            color: BUBBLE_BORDER,
+        },
+        ..Default::default()
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum Icon {
     Minimize,
@@ -121,6 +206,7 @@ pub enum Icon {
     Clear,
     Copy,
     Paste,
+    Settings,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -217,6 +303,32 @@ impl<Message> canvas::Program<Message> for IconCanvas {
                 let second = canvas::Path::line(Point::new(18.0, 6.0), Point::new(6.0, 18.0));
                 frame.stroke(&first, stroke);
                 frame.stroke(&second, stroke);
+            }
+            Icon::Settings => {
+                let center = Point::new(12.0, 12.0);
+                let inner = canvas::Path::circle(center, 4.5);
+                let outer = canvas::Path::circle(center, 7.5);
+                frame.stroke(&inner, stroke);
+                frame.stroke(&outer, stroke);
+
+                let tooth_stroke = canvas::Stroke::default()
+                    .with_color(self.color)
+                    .with_width(2.2)
+                    .with_line_cap(canvas::LineCap::Round);
+                for index in 0..8 {
+                    let angle = index as f32 * std::f32::consts::TAU / 8.0;
+                    let (sin, cos) = angle.sin_cos();
+                    let start = Point::new(
+                        center.x + cos * 7.5,
+                        center.y + sin * 7.5,
+                    );
+                    let end = Point::new(
+                        center.x + cos * 10.2,
+                        center.y + sin * 10.2,
+                    );
+                    let tooth = canvas::Path::line(start, end);
+                    frame.stroke(&tooth, tooth_stroke);
+                }
             }
         }
 

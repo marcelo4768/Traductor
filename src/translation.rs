@@ -1,7 +1,8 @@
-//! Lógica de traducción bidireccional Español <-> Inglés con fallback entre
-//! proveedores. Independiente de la UI: expone un `Stream` de eventos.
+//! Lógica de traducción bidireccional Español <-> Inglés. Independiente de la
+//! UI: expone un `Stream` de eventos.
 
-use crate::config::{Config, ProviderKind};
+use crate::argos;
+use crate::config::{Config, EngineKind, TranslationMode};
 use crate::providers;
 use iced::futures::channel::mpsc;
 use iced::futures::stream::{self, Stream, StreamExt};
@@ -19,37 +20,29 @@ markdown code fences, or any extra commentary. Preserve line breaks.";
 #[derive(Debug, Clone)]
 pub enum TranslationEvent {
     Started {
-        provider: ProviderKind,
+        engine: EngineKind,
     },
     Delta {
         text: String,
     },
     ProviderFailed {
-        provider: ProviderKind,
+        engine: EngineKind,
         error: String,
         had_output: bool,
     },
     Finished {
-        provider: ProviderKind,
+        engine: EngineKind,
     },
     AllFailed(String),
 }
 
-/// Filtra en vivo bloques `<think>...</think>` que algunos modelos (p. ej. Qwen 3
-/// vía OpenRouter) incluyen literalmente dentro de `delta.content`, incluso si
-/// las etiquetas llegan partidas entre varios fragmentos del streaming.
+/// Filtra en vivo bloques `<think>...</think>` que algunos modelos incluyen
+/// literalmente dentro del contenido, incluso si las etiquetas llegan
+/// partidas entre varios fragmentos del streaming.
+#[derive(Default)]
 struct ThinkFilter {
     buf: String,
     inside: bool,
-}
-
-impl Default for ThinkFilter {
-    fn default() -> Self {
-        Self {
-            buf: String::new(),
-            inside: false,
-        }
-    }
 }
 
 fn trailing_prefix_len(buf: &str, tag: &str) -> usize {
@@ -107,8 +100,7 @@ impl ThinkFilter {
     }
 }
 
-/// Crea un stream de eventos de traducción, probando los proveedores activos en
-/// orden hasta que uno complete la respuesta.
+/// Crea un stream de eventos de traducción para la configuración actual.
 pub fn translation_stream(
     client: Client,
     config: Config,
@@ -132,126 +124,199 @@ async fn run(
         return;
     }
 
-    let providers = config.active_providers();
-    if providers.is_empty() {
-        let _ = sender
-            .send(TranslationEvent::AllFailed(
-                "No hay proveedores configurados: completa config.toml".into(),
-            ))
-            .await;
-        return;
-    }
-
-    let system_prompt = config.system_prompt.as_deref().unwrap_or(SYSTEM_PROMPT);
-    let mut errors: Vec<String> = Vec::new();
-
-    for provider in &providers {
-        if cancel.is_cancelled() {
-            return;
-        }
-
-        let _ = sender
-            .send(TranslationEvent::Started {
-                provider: provider.kind,
-            })
-            .await;
-
-        let mut had_output = false;
-        let mut think_filter = ThinkFilter::default();
-        let result = providers::stream_completion(
-            &client,
-            provider,
-            system_prompt,
-            &text,
-            &cancel,
-            |delta| {
-                let mut clean_chunks: Vec<String> = Vec::new();
-                think_filter.feed(&delta, &mut |clean| {
-                    if !clean.is_empty() {
-                        clean_chunks.push(clean.to_string());
-                    }
-                });
-                if !clean_chunks.is_empty() {
-                    had_output = true;
+    match config.mode {
+        TranslationMode::AiOnly => {
+            if let Err((error, had_output)) =
+                run_ai(&client, &config, &text, &cancel, &mut sender).await
+            {
+                if cancel.is_cancelled() {
+                    return;
                 }
-                let mut sender = sender.clone();
-                async move {
-                    for clean in clean_chunks {
-                        let _ = sender.send(TranslationEvent::Delta { text: clean }).await;
-                    }
-                }
-            },
-        )
-        .await;
-
-        if result.is_ok() {
-            let mut tail: Vec<String> = Vec::new();
-            think_filter.finish(&mut |clean| {
-                if !clean.is_empty() {
-                    tail.push(clean.to_string());
-                }
-            });
-            for clean in tail {
-                let _ = sender.send(TranslationEvent::Delta { text: clean }).await;
-            }
-        }
-
-        if cancel.is_cancelled() {
-            return;
-        }
-
-        match result {
-            Ok(()) => {
-                let _ = sender
-                    .send(TranslationEvent::Finished {
-                        provider: provider.kind,
-                    })
-                    .await;
-                return;
-            }
-            Err(e) => {
-                let message = format!("{}", e);
-                errors.push(message.clone());
+                let message = format!("IA: {}", error);
                 let _ = sender
                     .send(TranslationEvent::ProviderFailed {
-                        provider: provider.kind,
-                        error: message,
+                        engine: EngineKind::Ai,
+                        error: message.clone(),
                         had_output,
                     })
                     .await;
+                let _ = sender.send(TranslationEvent::AllFailed(message)).await;
+            }
+        }
+        TranslationMode::ArgosOnly => {
+            if let Err(error) = run_argos(&text, &cancel, &mut sender).await {
+                if cancel.is_cancelled() {
+                    return;
+                }
+                let message = format!("Argos: {}", error);
+                let _ = sender
+                    .send(TranslationEvent::ProviderFailed {
+                        engine: EngineKind::Argos,
+                        error: message.clone(),
+                        had_output: false,
+                    })
+                    .await;
+                let _ = sender.send(TranslationEvent::AllFailed(message)).await;
+            }
+        }
+        TranslationMode::AiWithArgosFallback => {
+            if let Err((ai_error, had_output)) =
+                run_ai(&client, &config, &text, &cancel, &mut sender).await
+            {
+                if cancel.is_cancelled() {
+                    return;
+                }
+                let ai_message = format!("IA: {}", ai_error);
+                let _ = sender
+                    .send(TranslationEvent::ProviderFailed {
+                        engine: EngineKind::Ai,
+                        error: ai_message.clone(),
+                        had_output,
+                    })
+                    .await;
+
+                if let Err(argos_error) = run_argos(&text, &cancel, &mut sender).await {
+                    if cancel.is_cancelled() {
+                        return;
+                    }
+                    let argos_message = format!("Argos: {}", argos_error);
+                    let _ = sender
+                        .send(TranslationEvent::ProviderFailed {
+                            engine: EngineKind::Argos,
+                            error: argos_message.clone(),
+                            had_output: false,
+                        })
+                        .await;
+                    let combined = format!("{}\n{}", ai_message, argos_message);
+                    let _ = sender.send(TranslationEvent::AllFailed(combined)).await;
+                }
             }
         }
     }
+}
+
+async fn run_ai(
+    client: &Client,
+    config: &Config,
+    text: &str,
+    cancel: &CancellationToken,
+    sender: &mut mpsc::Sender<TranslationEvent>,
+) -> Result<(), (String, bool)> {
+    let _ = sender
+        .send(TranslationEvent::Started {
+            engine: EngineKind::Ai,
+        })
+        .await;
+    if cancel.is_cancelled() {
+        return Err(("traducción cancelada".into(), false));
+    }
+
+    let system_prompt = config
+        .system_prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|prompt| !prompt.is_empty())
+        .unwrap_or(SYSTEM_PROMPT);
+
+    let mut had_output = false;
+    let mut think_filter = ThinkFilter::default();
+    let result = providers::stream_completion(
+        client,
+        &config.ai,
+        system_prompt,
+        text,
+        cancel,
+        |delta| {
+            let mut clean_chunks: Vec<String> = Vec::new();
+            think_filter.feed(&delta, &mut |clean| {
+                if !clean.is_empty() {
+                    clean_chunks.push(clean.to_string());
+                }
+            });
+            if !clean_chunks.is_empty() {
+                had_output = true;
+            }
+            let mut sender = sender.clone();
+            async move {
+                for clean in clean_chunks {
+                    let _ = sender
+                        .send(TranslationEvent::Delta { text: clean })
+                        .await;
+                }
+            }
+        },
+    )
+    .await;
+
+    if result.is_ok() {
+        let mut tail: Vec<String> = Vec::new();
+        think_filter.finish(&mut |clean| {
+            if !clean.is_empty() {
+                tail.push(clean.to_string());
+            }
+        });
+        for clean in tail {
+            had_output = true;
+            let _ = sender
+                .send(TranslationEvent::Delta { text: clean })
+                .await;
+        }
+    }
+
+    if cancel.is_cancelled() {
+        return Err(("traducción cancelada".into(), had_output));
+    }
+
+    match result {
+        Ok(()) if had_output => {
+            let _ = sender
+                .send(TranslationEvent::Finished {
+                    engine: EngineKind::Ai,
+                })
+                .await;
+            Ok(())
+        }
+        Ok(()) => Err((
+            "la respuesta del proveedor no contiene texto utilizable".into(),
+            false,
+        )),
+        Err(error) => Err((format!("{:#}", error), had_output)),
+    }
+}
+
+async fn run_argos(
+    text: &str,
+    cancel: &CancellationToken,
+    sender: &mut mpsc::Sender<TranslationEvent>,
+) -> Result<(), String> {
+    let _ = sender
+        .send(TranslationEvent::Started {
+            engine: EngineKind::Argos,
+        })
+        .await;
+    if cancel.is_cancelled() {
+        return Err("traducción cancelada".into());
+    }
+
+    let translated = argos::translate(text, cancel).await?;
+    if cancel.is_cancelled() {
+        return Err("traducción cancelada".into());
+    }
 
     let _ = sender
-        .send(TranslationEvent::AllFailed(errors.join(" | ")))
+        .send(TranslationEvent::Delta { text: translated })
         .await;
+    let _ = sender
+        .send(TranslationEvent::Finished {
+            engine: EngineKind::Argos,
+        })
+        .await;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::ProviderKind;
-
-    #[test]
-    fn config_uses_configured_fallback_order() {
-        let raw = r#"
-            providers = ["openrouter", "ollama", "groq"]
-            [openrouter]
-            api_key = "sk-or-test"
-            [groq]
-            api_key = ""
-            [ollama]
-            enabled = true
-        "#;
-        let cfg: Config = toml::from_str(raw).unwrap();
-        let active: Vec<ProviderKind> = cfg
-            .active_providers()
-            .into_iter()
-            .map(|p| p.kind)
-            .collect();
-        assert_eq!(active, vec![ProviderKind::OpenRouter]);
-    }
 
     #[test]
     fn prompt_is_strict_and_bidirectional() {
@@ -287,8 +352,8 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requiere proveedor local configurado"]
-    async fn streams_translation_with_ollama() {
+    #[ignore = "requiere un proveedor real configurado"]
+    async fn streams_translation_with_configured_provider() {
         providers::init_crypto();
         let cfg = Config::default();
         let client = providers::http_client().unwrap();

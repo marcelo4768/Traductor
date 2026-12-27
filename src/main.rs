@@ -1,4 +1,10 @@
+#![cfg_attr(
+    all(target_os = "windows", not(debug_assertions)),
+    windows_subsystem = "windows"
+)]
+
 mod app;
+mod argos;
 mod config;
 mod providers;
 mod theme_ui;

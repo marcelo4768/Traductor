@@ -5,13 +5,14 @@ edition = "2021"
 
 [dependencies]
 iced = { version = "0.14", features = ["tokio", "canvas"] }
+# En reqwest 0.13 la feature "rustls" es el equivalente a rustls-tls:
+# TLS estático con aws-lc-rs/rustls, sin OpenSSL ni DLLs externas.
 reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "rustls"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12", "logging"] }
 tokio = { version = "1", features = ["full"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-toml = "0.8"
 dirs = "5.0"
 
 [profile.release]
