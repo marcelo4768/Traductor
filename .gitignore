@@ -26,3 +26,6 @@ id_rsa
 id_rsa.*
 id_ed25519
 id_ed25519.*
+
+# Archivo de registro de fallos
+crash.log
