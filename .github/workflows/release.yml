@@ -71,8 +71,8 @@ jobs:
           if-no-files-found: error
 
   build-macos:
-    name: Build (macos-14, aarch64-apple-darwin)
-    runs-on: macos-14
+    name: Build (macos-15, aarch64-apple-darwin)
+    runs-on: macos-15
     timeout-minutes: 60
     steps:
       - name: Checkout

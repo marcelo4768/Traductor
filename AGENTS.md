@@ -4,7 +4,7 @@ Estas normas son de cumplimiento permanente para cualquier agente o colaborador 
 
 ## 1. Compilación en macOS (GitHub Actions)
 
-- Usar exclusivamente el runner oficial Apple Silicon `macos-14`.
+- Usar exclusivamente el runner oficial Apple Silicon vigente `macos-15` (`macos-14` fue retirado por GitHub).
 - Nunca usar etiquetas no soportadas como `macos-14-arm64-us-default` ni runners Intel (`macos-13`, `macos-15-intel`, etc.).
 - Compilar únicamente para el target `aarch64-apple-darwin`.
 - Está prohibido generar binarios universales (`lipo`) o compilar para `x86_64-apple-darwin`.
