@@ -23,3 +23,4 @@ Estas normas son de cumplimiento permanente para cualquier agente o colaborador 
 
 - Al actualizar el repositorio y las releases, hacer push a la rama principal (`main` o `master`).
 - Crear y subir el siguiente tag `v*` correlativo, incrementando la versión patch sobre el último tag existente (por ejemplo, `v1.0.2` -> `v1.0.3`), para disparar GitHub Actions y publicar la nueva Release.
+- El job de macOS (`macos-15` / `aarch64-apple-darwin`) debe tener `continue-on-error: true` y no bloquear la publicación: la Release debe depender solo de Linux/Windows y publicar los artefactos disponibles (glob), de modo que una falta temporal de capacidad del runner macOS arm64 no impida publicar y luego se pueda reintentar solo macOS con `Re-run failed jobs`.

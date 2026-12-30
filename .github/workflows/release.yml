@@ -73,6 +73,7 @@ jobs:
   build-macos:
     name: Build (macos-15, aarch64-apple-darwin)
     runs-on: macos-15
+    continue-on-error: true
     timeout-minutes: 60
     steps:
       - name: Checkout
@@ -104,12 +105,12 @@ jobs:
 
   release:
     name: Publishes Release
-    needs: [build, build-macos]
+    needs: build
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - name: Download all artifacts
+      - name: Download all available artifacts
         uses: actions/download-artifact@v4
         with:
           path: dist
@@ -120,8 +121,4 @@ jobs:
         with:
           draft: false
           generate_release_notes: true
-          files: |
-            dist/traductor-linux-x86_64
-            dist/traductor-linux-x86_64.tar.gz
-            dist/traductor-windows-x86_64.exe
-            dist/traductor-macos.tar.gz
+          files: dist/*
