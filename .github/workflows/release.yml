@@ -13,6 +13,7 @@ jobs:
   build:
     name: Build (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -26,10 +27,6 @@ jobs:
             artifact: traductor-windows
             files: |
               traductor-windows-x86_64.exe
-          - os: macos-latest
-            artifact: traductor-macos
-            files: |
-              traductor-macos.tar.gz
 
     steps:
       - name: Checkout
@@ -66,28 +63,6 @@ jobs:
         if: runner.os == 'Windows'
         run: Copy-Item target/x86_64-pc-windows-msvc/release/traductor.exe traductor-windows-x86_64.exe
 
-      - name: Install macOS targets
-        if: runner.os == 'macOS'
-        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
-
-      - name: Build macOS (Apple Silicon)
-        if: runner.os == 'macOS'
-        run: cargo build --release --bin traductor --target aarch64-apple-darwin
-
-      - name: Build macOS (Intel)
-        if: runner.os == 'macOS'
-        run: cargo build --release --bin traductor --target x86_64-apple-darwin
-
-      - name: Package macOS
-        if: runner.os == 'macOS'
-        run: |
-          lipo -create \
-            target/aarch64-apple-darwin/release/traductor \
-            target/x86_64-apple-darwin/release/traductor \
-            -output traductor-macos
-          chmod +x traductor-macos
-          tar -czf traductor-macos.tar.gz traductor-macos
-
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -95,9 +70,41 @@ jobs:
           path: ${{ matrix.files }}
           if-no-files-found: error
 
+  build-macos:
+    name: Build (macos-14, aarch64-apple-darwin)
+    runs-on: macos-14
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build macOS (Apple Silicon)
+        run: cargo build --release --bin traductor --target aarch64-apple-darwin
+
+      - name: Package macOS
+        run: |
+          cp target/aarch64-apple-darwin/release/traductor traductor-macos
+          chmod +x traductor-macos
+          tar -czf traductor-macos.tar.gz traductor-macos
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: traductor-macos
+          path: traductor-macos.tar.gz
+          if-no-files-found: error
+
   release:
     name: Publishes Release
-    needs: build
+    needs: [build, build-macos]
     runs-on: ubuntu-latest
     permissions:
       contents: write
