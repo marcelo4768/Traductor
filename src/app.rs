@@ -1,5 +1,4 @@
-use crate::argos::{self, ArgosStatus};
-use crate::config::{Config, ProviderFormat, TranslationMode};
+use crate::config::{Config, ProviderFormat, ProviderProfile};
 use crate::providers;
 use crate::theme_ui::*;
 use crate::translation::{self, TranslationEvent};
@@ -8,15 +7,21 @@ use iced::futures::StreamExt;
 use iced::widget::{
     button, column, container, mouse_area, row, scrollable, stack, text, text_editor, Space,
 };
-use iced::{clipboard, mouse, window, Alignment, Color, Element, Length, Padding, Subscription, Task};
+use iced::{clipboard, mouse, window, Alignment, Element, Length, Padding, Subscription, Task};
 use reqwest::Client;
-use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 const DEBOUNCE_MS: u64 = 250;
 const LOADING_HINT: &str = "...";
+const ROOT_PADDING: f32 = 10.0;
+const ACTION_BUTTON_SIZE: f32 = 54.0;
+const WINDOW_BUTTON_SIZE: f32 = 38.0;
+const ACTION_BUTTON_MARGIN: f32 = 20.0;
+const ACTION_BUTTON_SPACING: f32 = 10.0;
+const SETTINGS_FIELD_HEIGHT: f32 = 36.0;
+const SETTINGS_SCROLL_ID: &str = "settings_scroll";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Side {
@@ -42,6 +47,7 @@ impl Side {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsField {
+    Name,
     Url,
     ApiKey,
     Model,
@@ -50,18 +56,12 @@ pub enum SettingsField {
 impl SettingsField {
     fn widget_id(self) -> iced::widget::Id {
         match self {
+            SettingsField::Name => iced::widget::Id::new("settings_name"),
             SettingsField::Url => iced::widget::Id::new("settings_url"),
             SettingsField::ApiKey => iced::widget::Id::new("settings_api_key"),
             SettingsField::Model => iced::widget::Id::new("settings_model"),
         }
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ArgosJob {
-    InstallBase,
-    InstallLanguage(String),
-    UninstallLanguage(String),
 }
 
 #[derive(Debug, Clone)]
@@ -80,8 +80,8 @@ pub enum Message {
         event: TranslationEvent,
     },
     Clear,
-    Copy(Side),
-    Paste(Side),
+    CopyTranslation,
+    PasteSource,
     ClipboardPasted {
         side: Side,
         text: Option<String>,
@@ -98,13 +98,15 @@ pub enum Message {
     ContextPaste(Side),
     ContextSelectAll(Side),
     OpenSettings,
-    SettingsMode(TranslationMode),
+    SettingsSelectProvider(usize),
+    SettingsAddCustom,
+    SettingsDeleteProvider,
     SettingsFormat(ProviderFormat),
     SettingsFieldAction {
         field: SettingsField,
         action: text_editor::Action,
     },
-    SettingsFieldFocus(SettingsField),
+    SettingsScrolled { offset_y: f32, max_offset_y: f32 },
     SettingsFieldMenu(SettingsField),
     CloseSettingsFieldMenu,
     SettingsFieldPaste(SettingsField),
@@ -114,14 +116,8 @@ pub enum Message {
         text: Option<String>,
     },
     SettingsToggleShowApiKey,
-    SettingsSave,
-    ArgosStatusLoaded(ArgosStatus),
-    ArgosToggleLanguage(String),
-    ArgosJobFinished {
-        job: ArgosJob,
-        result: Result<String, String>,
-    },
-    ArgosClearNotice(String),
+    SettingsSaveProfile,
+    SettingsSaveAndClose,
     DragWindow,
     ResizeWindow(window::Direction),
     MinimizeWindow,
@@ -140,6 +136,9 @@ pub struct TranslatorApp {
     generation: u64,
     cancel: Option<CancellationToken>,
     translated: String,
+    /// Último panel usado como origen / destino de traducción.
+    last_source: Side,
+    last_target: Side,
     is_maximized: bool,
     /// Menú contextual: panel sobre el que se abrió y posición en la ventana.
     context_menu: Option<(Side, f32, f32)>,
@@ -149,29 +148,38 @@ pub struct TranslatorApp {
     window_h: f32,
     settings_open: bool,
     settings_draft: Config,
+    form_profile: ProviderProfile,
+    editing_index: Option<usize>,
     settings_error: Option<String>,
+    settings_notice: Option<String>,
+    name_editor: text_editor::Content,
     url_editor: text_editor::Content,
     api_key_editor: text_editor::Content,
     model_editor: text_editor::Content,
     settings_menu: Option<(SettingsField, f32, f32)>,
     show_api_key: bool,
-    argos_status: Option<ArgosStatus>,
-    argos_queue: VecDeque<ArgosJob>,
-    argos_active_job: Option<ArgosJob>,
-    argos_installing_languages: Vec<String>,
-    argos_removing_language: Option<String>,
-    argos_notice: Option<String>,
-    argos_auto_attempted: bool,
+    /// `Id` persistente del `scrollable` de ajustes (`iced::widget::Id` en iced 0.14).
+    /// Se crea una sola vez en `new`, nunca dinámicamente en `view()`.
+    settings_scroll_id: iced::widget::Id,
+    /// Último offset vertical conocido del `scrollable` de ajustes, para restaurarlo
+    /// si iced llegara a reiniciarlo o auto-desplazarlo al reconstruir widgets.
+    settings_scroll_offset: f32,
+    settings_max_scroll: f32,
 }
 
 impl TranslatorApp {
     pub fn new() -> (Self, Task<Message>) {
         providers::init_crypto();
         let config = crate::config::load();
-        let url_editor = text_editor::Content::with_text(&config.ai.base_url);
-        let api_key_editor = text_editor::Content::with_text(&config.ai.api_key);
-        let model_editor = text_editor::Content::with_text(&config.ai.model);
-        let detect_argos_on_start = uses_argos(config.mode);
+        let initial_profile = config
+            .active_profile()
+            .cloned()
+            .unwrap_or_else(ProviderProfile::default);
+        let initial_index = config
+            .providers
+            .iter()
+            .position(|p| p.name == initial_profile.name);
+
         let mut app = Self {
             left: text_editor::Content::new(),
             right: text_editor::Content::new(),
@@ -183,6 +191,8 @@ impl TranslatorApp {
             generation: 0,
             cancel: None,
             translated: String::new(),
+            last_source: Side::Left,
+            last_target: Side::Right,
             is_maximized: false,
             context_menu: None,
             cursor_x: 100.0,
@@ -190,38 +200,26 @@ impl TranslatorApp {
             window_w: 1040.0,
             window_h: 660.0,
             settings_open: false,
+            form_profile: initial_profile.clone(),
+            editing_index: initial_index,
             settings_error: None,
-            url_editor,
-            api_key_editor,
-            model_editor,
+            settings_notice: None,
+            name_editor: text_editor::Content::with_text(&initial_profile.name),
+            url_editor: text_editor::Content::with_text(&initial_profile.base_url),
+            api_key_editor: text_editor::Content::with_text(&initial_profile.api_key),
+            model_editor: text_editor::Content::with_text(&initial_profile.model),
             settings_menu: None,
             show_api_key: false,
-            argos_status: None,
-            argos_queue: VecDeque::new(),
-            argos_active_job: None,
-            argos_installing_languages: Vec::new(),
-            argos_removing_language: None,
-            argos_notice: None,
-            argos_auto_attempted: false,
+            settings_scroll_id: iced::widget::Id::new(SETTINGS_SCROLL_ID),
+            settings_scroll_offset: 0.0,
+            settings_max_scroll: 0.0,
         };
-        // [temporal verificación visual]
-        if std::env::var_os("TRADUCTOR_VISUAL_CHECK").is_some() {
-            app.left = text_editor::Content::with_text("hola mundo");
-            app.right = text_editor::Content::with_text("hello world");
-            app.left.perform(text_editor::Action::SelectAll);
-            app.context_menu = Some((Side::Left, 300.0, 300.0));
-        }
+        app.editing_index = initial_index;
         let focus = iced::widget::operation::focus(Side::Left.editor_id());
-        if detect_argos_on_start {
-            let detect = Task::perform(argos::detect_status(), Message::ArgosStatusLoaded);
-            (app, Task::batch([focus, detect]))
-        } else {
-            (app, focus)
-        }
+        (app, focus)
     }
 
-    /// Rastrea el cursor y el tamaño de ventana para colocar el menú contextual
-    /// exactamente igual que ClassicNotes.
+    /// Rastrea el cursor y el tamaño de ventana para colocar el menú contextual.
     pub fn subscription(&self) -> Subscription<Message> {
         event::listen_with(|event, _status, _id| match event {
             Event::Mouse(mouse::Event::CursorMoved { position }) => {
@@ -265,6 +263,8 @@ impl TranslatorApp {
                     self.replace_editor(side.other(), "");
                     return Task::none();
                 }
+                self.last_source = side;
+                self.last_target = side.other();
                 self.spawn_translation(text, side.other(), gen)
             }
             Message::TranslationEvent { gen, target, event } => {
@@ -272,35 +272,19 @@ impl TranslatorApp {
                     return Task::none();
                 }
                 match event {
-                    TranslationEvent::Started { engine } => {
-                        eprintln!("[traductor] usando {}", engine.as_str());
+                    TranslationEvent::Started => {
                         self.translated.clear();
                         self.set_display(target, LOADING_HINT, true);
                     }
-                    TranslationEvent::ProviderFailed {
-                        engine,
-                        error,
-                        had_output,
-                    } => {
-                        eprintln!(
-                            "[traductor] fallo en {} ({}): {}",
-                            engine.as_str(),
-                            if had_output { "salida parcial" } else { "sin salida" },
-                            error
-                        );
-                        if had_output {
-                            self.translated.clear();
-                            self.set_display(target, LOADING_HINT, true);
-                        }
-                    }
                     TranslationEvent::Delta { text } => {
+                        self.last_target = target;
                         *self.hint_mut(target) = None;
                         self.translated.push_str(&text);
                         let translated = self.translated.clone();
                         self.replace_editor(target, &translated);
                     }
-                    TranslationEvent::Finished { engine } => {
-                        eprintln!("[traductor] completado por {}", engine.as_str());
+                    TranslationEvent::Finished => {
+                        *self.hint_mut(target) = None;
                     }
                     TranslationEvent::AllFailed(error) => {
                         eprintln!("[traductor] traducción fallida: {:#}", error);
@@ -315,10 +299,12 @@ impl TranslatorApp {
                 self.invalidate();
                 self.replace_editor(Side::Left, "");
                 self.replace_editor(Side::Right, "");
+                self.last_source = Side::Left;
+                self.last_target = Side::Right;
                 iced::widget::operation::focus(Side::Left.editor_id())
             }
-            // Botón inferior Copiar: copia todo el texto de ese panel.
-            Message::Copy(side) => {
+            Message::CopyTranslation => {
+                let side = self.last_target;
                 let text = self.editor_text(side);
                 if !text.is_empty() && self.hint(side).is_none() {
                     write_wayland_clip(&text);
@@ -327,21 +313,7 @@ impl TranslatorApp {
                     Task::none()
                 }
             }
-            // Menú contextual Copiar: copia la selección, o todo el panel si no hay selección.
-            Message::ContextCopy(side) => {
-                self.context_menu = None;
-                let to_copy = self
-                    .editor(side)
-                    .selection()
-                    .unwrap_or_else(|| self.editor_text(side));
-                if !to_copy.is_empty() && self.hint(side).is_none() {
-                    write_wayland_clip(&to_copy);
-                    clipboard::write(to_copy)
-                } else {
-                    Task::none()
-                }
-            }
-            Message::Paste(side) => self.read_clipboard(side),
+            Message::PasteSource => self.read_clipboard(self.last_source),
             Message::ClipboardPasted { side, text } => {
                 let Some(text) = text else {
                     return Task::none();
@@ -355,6 +327,19 @@ impl TranslatorApp {
                     text_editor::Edit::Paste(Arc::new(text)),
                 ));
                 self.on_text_changed(side, true)
+            }
+            Message::ContextCopy(side) => {
+                self.context_menu = None;
+                let to_copy = self
+                    .editor(side)
+                    .selection()
+                    .unwrap_or_else(|| self.editor_text(side));
+                if !to_copy.is_empty() && self.hint(side).is_none() {
+                    write_wayland_clip(&to_copy);
+                    clipboard::write(to_copy)
+                } else {
+                    Task::none()
+                }
             }
             Message::FocusEditor(side) => iced::widget::operation::focus(side.editor_id()),
             Message::CursorMoved(x, y) => {
@@ -405,64 +390,147 @@ impl TranslatorApp {
                 self.settings_menu = None;
                 self.settings_draft = self.config.clone();
                 self.settings_error = None;
+                self.settings_notice = None;
                 self.show_api_key = false;
-                self.reset_settings_fields();
-                if self.argos_active_job.is_none() && self.argos_queue.is_empty() {
-                    self.argos_auto_attempted = false;
-                    self.argos_notice = None;
+
+                if let Some(index) = self
+                    .settings_draft
+                    .providers
+                    .iter()
+                    .position(|p| p.name == self.settings_draft.active_provider)
+                    .or(if self.settings_draft.providers.is_empty() {
+                        None
+                    } else {
+                        Some(0)
+                    })
+                {
+                    let profile = self.settings_draft.providers[index].clone();
+                    self.editing_index = Some(index);
+                    self.load_form(&profile);
+                } else {
+                    self.editing_index = None;
+                    let custom = ProviderProfile::default();
+                    self.load_form(&custom);
                 }
+
                 self.settings_open = true;
-                Task::perform(argos::detect_status(), Message::ArgosStatusLoaded)
+                self.settings_scroll_offset = 0.0;
+                iced::widget::operation::scroll_to(
+                    self.settings_scroll_id.clone(),
+                    iced::widget::scrollable::AbsoluteOffset {
+                        x: Some(0.0),
+                        y: Some(0.0),
+                    },
+                )
             }
-            Message::SettingsMode(mode) => {
-                let previous = self.settings_draft.mode;
-                self.settings_draft.mode = mode;
+            Message::SettingsSelectProvider(index) => {
+                if let Some(profile) = self.settings_draft.providers.get(index).cloned() {
+                    self.editing_index = Some(index);
+                    self.load_form(&profile);
+                    self.settings_draft.active_provider = profile.name;
+                    self.settings_notice = None;
+                    self.settings_menu = None;
+                    if let Err(error) = self.persist_draft() {
+                        self.settings_error = Some(error);
+                    } else {
+                        self.settings_error = None;
+                    }
+                }
+                self.preserve_settings_scroll()
+            }
+            Message::SettingsAddCustom => {
+                self.editing_index = None;
+                let name = unique_name(&self.settings_draft.providers, "Custom");
+                let profile = ProviderProfile::with_format(name, ProviderFormat::OpenAi);
+                self.load_form(&profile);
                 self.settings_error = None;
-                if uses_argos(mode) {
-                    if !uses_argos(previous) {
-                        self.argos_auto_attempted = false;
+                self.settings_notice = None;
+                self.settings_menu = None;
+                Task::none()
+            }
+            Message::SettingsDeleteProvider => {
+                if let Some(index) = self
+                    .editing_index
+                    .filter(|&i| i < self.settings_draft.providers.len())
+                {
+                    let removed_name = self.settings_draft.providers[index].name.clone();
+                    self.settings_draft.providers.remove(index);
+                    if self.settings_draft.active_provider == removed_name {
+                        self.settings_draft.active_provider = self
+                            .settings_draft
+                            .providers
+                            .first()
+                            .map(|p| p.name.clone())
+                            .unwrap_or_default();
                     }
-                    if self.argos_status.is_none() {
-                        return Task::perform(argos::detect_status(), Message::ArgosStatusLoaded);
+
+                    self.settings_menu = None;
+                    self.settings_notice = None;
+                    self.settings_error = None;
+
+                    if let Err(error) = self.persist_draft() {
+                        self.settings_error = Some(error);
                     }
-                    if self.argos_active_job.is_none()
-                        && self.argos_queue.is_empty()
-                        && self.argos_needs_initial_base()
-                    {
-                        self.argos_auto_attempted = true;
-                        return self.start_initial_base_install();
+
+                    if self.settings_draft.providers.is_empty() {
+                        self.editing_index = None;
+                        let custom = ProviderProfile::with_format("Custom", ProviderFormat::OpenAi);
+                        self.load_form(&custom);
+                    } else {
+                        let next_index = index.min(self.settings_draft.providers.len() - 1);
+                        self.select_profile_index(next_index);
                     }
                 }
                 Task::none()
             }
             Message::SettingsFormat(format) => {
-                let previous = self.settings_draft.ai.format;
+                let previous = self.form_profile.format;
                 if previous != format {
-                    let old_url = self.settings_draft.ai.base_url.clone();
-                    let old_model = self.settings_draft.ai.model.clone();
-                    let url = self.settings_draft.ai.base_url.trim();
-                    if url.is_empty() || url == previous.default_base_url() {
-                        self.settings_draft.ai.base_url = format.default_base_url().to_string();
-                    }
-                    let model = self.settings_draft.ai.model.trim();
-                    if model.is_empty() || model == previous.default_model() {
-                        self.settings_draft.ai.model = format.default_model().to_string();
-                    }
-                    self.settings_draft.ai.format = format;
-                    if self.settings_draft.ai.base_url != old_url {
+                    let url = self.form_profile.base_url.trim();
+                    if url.is_empty() || self.form_profile.base_url == previous.default_base_url() {
+                        self.form_profile.base_url = format.default_base_url().to_string();
                         self.url_editor =
-                            text_editor::Content::with_text(&self.settings_draft.ai.base_url);
+                            text_editor::Content::with_text(&self.form_profile.base_url);
                     }
-                    if self.settings_draft.ai.model != old_model {
+
+                    if format == ProviderFormat::GoogleTranslate {
+                        self.form_profile.model.clear();
+                        self.model_editor = text_editor::Content::new();
+                    } else if self.form_profile.model.trim().is_empty()
+                        || (previous == ProviderFormat::GoogleTranslate)
+                    {
+                        self.form_profile.model = format.default_model().to_string();
                         self.model_editor =
-                            text_editor::Content::with_text(&self.settings_draft.ai.model);
+                            text_editor::Content::with_text(&self.form_profile.model);
                     }
+
+                    self.form_profile.format = format;
                 }
                 self.settings_error = None;
+                self.settings_notice = None;
                 Task::none()
             }
             Message::SettingsFieldAction { field, action } => {
+                // `text_editor` captura la rueda del ratón sobre el campo y emite
+                // `Action::Scroll`. La redirigimos al `scrollable` de ajustes para
+                // que la rueda funcione también encima de los campos de texto.
+                if let text_editor::Action::Scroll { lines } = action {
+                    if lines == 0 {
+                        return Task::none();
+                    }
+                    let delta_y = lines as f32 * 12.0;
+                    self.settings_scroll_offset = (self.settings_scroll_offset + delta_y)
+                        .clamp(0.0, self.settings_max_scroll);
+                    return iced::widget::operation::scroll_by(
+                        self.settings_scroll_id.clone(),
+                        iced::widget::scrollable::AbsoluteOffset { x: 0.0, y: delta_y },
+                    );
+                }
                 self.settings_error = None;
+                self.settings_notice = None;
+                if self.is_field_disabled(field) {
+                    return Task::none();
+                }
                 let action = match action {
                     text_editor::Action::SelectWord | text_editor::Action::SelectLine => {
                         text_editor::Action::SelectAll
@@ -485,24 +553,36 @@ impl TranslatorApp {
                 let is_edit = action.is_edit();
                 self.settings_field_content_mut(field).perform(action);
                 if is_edit {
-                    self.sync_draft_from_field(field);
+                    self.sync_form_from_field(field);
                 }
                 Task::none()
             }
-            Message::SettingsFieldFocus(field) => {
-                iced::widget::operation::focus(field.widget_id())
+            Message::SettingsScrolled {
+                offset_y,
+                max_offset_y,
+            } => {
+                self.settings_scroll_offset = offset_y;
+                self.settings_max_scroll = max_offset_y;
+                Task::none()
             }
             Message::SettingsFieldMenu(field) => {
+                if self.is_field_disabled(field) {
+                    return Task::none();
+                }
                 self.settings_menu = Some((field, self.cursor_x, self.cursor_y));
-                iced::widget::operation::focus(field.widget_id())
+                // No llamamos a `operation::focus` aquí: `text_editor` ya enfoca
+                // con clic izquierdo por sí mismo, y forzar foco al abrir el menú
+                // puede disparar auto-scroll o reconstrucciones con salto.
+                self.preserve_settings_scroll()
             }
             Message::CloseSettingsFieldMenu => {
                 self.settings_menu = None;
-                Task::none()
+                self.preserve_settings_scroll()
             }
             Message::SettingsFieldPaste(field) => {
                 self.settings_menu = None;
-                self.paste_settings_field(field)
+                let restore = self.preserve_settings_scroll();
+                Task::batch([restore, self.paste_settings_field(field)])
             }
             Message::SettingsFieldCopy(field) => {
                 self.settings_menu = None;
@@ -523,123 +603,59 @@ impl TranslatorApp {
                         self.apply_settings_paste(field, text);
                     }
                 }
-                Task::none()
+                self.preserve_settings_scroll()
             }
             Message::SettingsToggleShowApiKey => {
                 self.show_api_key = !self.show_api_key;
-                Task::none()
+                self.preserve_settings_scroll()
             }
-            Message::SettingsSave => {
-                let draft = self.settings_draft.normalized();
-                if let Err(error) = draft.validate() {
-                    self.settings_error = Some(error);
-                    return Task::none();
-                }
-                self.settings_draft = draft.clone();
-                match draft.save() {
-                    Ok(path) => {
-                        eprintln!(
-                            "[traductor] configuración guardada en {}",
-                            path.display()
-                        );
-                        self.config = draft;
-                        self.settings_open = false;
+            Message::SettingsSaveProfile => {
+                match self.upsert_form_into_draft() {
+                    Ok(index) => {
+                        self.editing_index = Some(index);
+                        let saved = self.settings_draft.providers[index].clone();
+                        self.load_form(&saved);
                         self.settings_menu = None;
-                        self.settings_error = None;
+                        match self.persist_draft() {
+                            Ok(()) => {
+                                self.settings_error = None;
+                                self.settings_notice = Some("Guardado en config.toml".into());
+                            }
+                            Err(error) => {
+                                self.settings_error = Some(error);
+                                self.settings_notice = None;
+                            }
+                        }
                     }
                     Err(error) => {
-                        eprintln!(
-                            "[traductor] error al guardar la configuración: {:#}",
-                            error
-                        );
                         self.settings_error = Some(error);
+                        self.settings_notice = None;
                     }
                 }
-                Task::none()
+                self.preserve_settings_scroll()
             }
-            Message::ArgosStatusLoaded(status) => {
-                self.argos_status = Some(status);
-                if self.argos_active_job.is_none() {
-                    if !self.argos_queue.is_empty() {
-                        return self.start_next_argos_job();
-                    }
-                    if self.argos_needs_initial_base() {
-                        self.argos_auto_attempted = true;
-                        return self.start_initial_base_install();
-                    }
-                }
-                Task::none()
-            }
-            Message::ArgosToggleLanguage(lang) => {
-                self.argos_notice = None;
-                if self.argos_installing_languages.contains(&lang) {
-                    return self.set_argos_notice("Descargando...");
-                }
-                if self.argos_removing_language.as_deref() == Some(lang.as_str()) {
-                    return self.set_argos_notice("Eliminando...");
-                }
-                let Some(status) = self.argos_status.clone() else {
-                    return self.set_argos_notice("Comprobando...");
-                };
-
-                if status.installed_languages.contains(&lang) {
-                    if self.argos_active_job.is_some() || !self.argos_queue.is_empty() {
-                        return self.set_argos_notice("Espera...");
-                    }
-                    let removed_pairs = status
-                        .installed_pairs
-                        .iter()
-                        .filter(|pair| pair_involves_language(pair, &lang))
-                        .count();
-                    if removed_pairs == 0 {
-                        return Task::none();
-                    }
-                    if status.installed_pairs.len() <= removed_pairs {
-                        return self.set_argos_notice("Mantén otro idioma");
-                    }
-                    self.argos_removing_language = Some(lang.clone());
-                    self.argos_queue.push_back(ArgosJob::UninstallLanguage(lang));
-                    self.start_next_argos_job()
-                } else {
-                    self.enqueue_install_language(lang)
-                }
-            }
-            Message::ArgosJobFinished { job, result } => {
-                self.argos_active_job = None;
-                match &job {
-                    ArgosJob::InstallBase => {
-                        self.argos_installing_languages
-                            .retain(|lang| lang != "en" && lang != "es");
-                    }
-                    ArgosJob::InstallLanguage(lang) => {
-                        self.argos_installing_languages.retain(|item| item != lang);
-                    }
-                    ArgosJob::UninstallLanguage(lang) => {
-                        if self.argos_removing_language.as_deref() == Some(lang.as_str()) {
-                            self.argos_removing_language = None;
+            Message::SettingsSaveAndClose => match self.upsert_form_into_draft() {
+                Ok(_) => {
+                    self.settings_menu = None;
+                    match self.persist_draft() {
+                        Ok(()) => {
+                            self.settings_open = false;
+                            self.settings_error = None;
+                            self.settings_notice = None;
+                            iced::widget::operation::focus(Side::Left.editor_id())
+                        }
+                        Err(error) => {
+                            self.settings_error = Some(error);
+                            Task::none()
                         }
                     }
                 }
-
-                let detect = Task::perform(argos::detect_status(), Message::ArgosStatusLoaded);
-                match result {
-                    Ok(message) => {
-                        eprintln!("[traductor] Argos: {}", message);
-                        detect
-                    }
-                    Err(error) => {
-                        eprintln!("[traductor] tarea de Argos fallida: {}", error);
-                        let notice = self.set_argos_notice("Error");
-                        Task::batch([detect, notice])
-                    }
+                Err(error) => {
+                    self.settings_error = Some(error);
+                    self.settings_notice = None;
+                    Task::none()
                 }
-            }
-            Message::ArgosClearNotice(text) => {
-                if self.argos_notice.as_deref() == Some(text.as_str()) {
-                    self.argos_notice = None;
-                }
-                Task::none()
-            }
+            },
             Message::DragWindow => window::latest().and_then(window::drag),
             Message::ResizeWindow(dir) => {
                 window::latest().and_then(move |id| window::drag_resize(id, dir))
@@ -670,7 +686,7 @@ impl TranslatorApp {
                 .height(Length::Fill),
             ]
             .spacing(10)
-            .padding(10)
+            .padding(ROOT_PADDING)
             .width(Length::Fill)
             .height(Length::Fill),
         )
@@ -681,23 +697,22 @@ impl TranslatorApp {
 
         let corners_overlay = self.corners_overlay();
 
-        let gear_button = button(
-            container(make_icon(Icon::Settings, TEXT_SECONDARY, 22.0))
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .center_x(Length::Fill)
-                .center_y(Length::Fill),
-        )
-        .padding(0)
-        .width(Length::Fixed(44.0))
-        .height(Length::Fixed(44.0))
-        .style(round_floating_button)
-        .on_press(Message::OpenSettings);
+        // 4 botones circulares individuales (sin burbuja que los envuelva) en
+        // columna al borde derecho, con 15 px entre ellos y 15 px de margen
+        // tanto respecto al borde derecho/inferior como al área de texto.
+        let actions_column = column![
+            floating_icon_button(Icon::Clear, Message::Clear),
+            floating_icon_button(Icon::Copy, Message::CopyTranslation),
+            floating_icon_button(Icon::Paste, Message::PasteSource),
+            floating_icon_button(Icon::Settings, Message::OpenSettings),
+        ]
+        .spacing(ACTION_BUTTON_SPACING)
+        .align_x(Alignment::Center);
 
-        let gear_layer: Element<'_, Message> = container(
+        let floating_layer: Element<'_, Message> = container(
             column![
                 Space::new().height(Length::Fill),
-                row![Space::new().width(Length::Fill), gear_button],
+                row![Space::new().width(Length::Fill), actions_column],
             ]
             .width(Length::Fill)
             .height(Length::Fill),
@@ -706,16 +721,17 @@ impl TranslatorApp {
         .height(Length::Fill)
         .padding(Padding {
             top: 0.0,
-            right: 18.0,
-            bottom: 18.0,
+            right: ACTION_BUTTON_MARGIN,
+            bottom: ACTION_BUTTON_MARGIN,
             left: 0.0,
         })
         .into();
 
-        let mut root: Element<'_, Message> = stack![content, corners_overlay, gear_layer]
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into();
+        let mut root: Element<'_, Message> =
+            stack![content, corners_overlay, floating_layer]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into();
 
         if let Some((menu_side, mx, my)) = self.context_menu {
             let menu_w = 220.0;
@@ -826,36 +842,39 @@ impl TranslatorApp {
         )
         .on_press(Message::DragWindow);
 
-        let save_button = button(text("← Guardar").size(14))
-            .padding([6, 12])
-            .style(bubble_button)
-            .on_press(Message::SettingsSave);
-
-        let top_bar = row![save_button, drag_area, self.window_controls()]
+        let top_bar = row![drag_area, self.window_controls()]
             .spacing(10)
             .align_y(Alignment::Center);
 
         let centered_content = container(self.settings_content())
             .width(Length::Fill)
-            .max_width(760.0);
+            .max_width(840.0);
 
         let settings_scroll = scrollable(
             container(centered_content)
                 .width(Length::Fill)
                 .align_x(Alignment::Center)
                 .padding(Padding {
-                    top: 4.0,
+                    top: 2.0,
                     right: 20.0,
-                    bottom: 20.0,
+                    bottom: 56.0,
                     left: 20.0,
                 }),
         )
+        .id(self.settings_scroll_id.clone())
+        .direction(iced::widget::scrollable::Direction::Vertical(
+            iced::widget::scrollable::Scrollbar::hidden(),
+        ))
+        .on_scroll(|viewport| Message::SettingsScrolled {
+            offset_y: viewport.absolute_offset().y,
+            max_offset_y: (viewport.content_bounds().height - viewport.bounds().height).max(0.0),
+        })
         .width(Length::Fill)
         .height(Length::Fill);
 
         let settings_root = container(
             column![top_bar, settings_scroll]
-                .spacing(10)
+                .spacing(8)
                 .padding(10)
                 .width(Length::Fill)
                 .height(Length::Fill),
@@ -865,320 +884,335 @@ impl TranslatorApp {
         .clip(true)
         .style(root_container);
 
-        let mut root: Element<'_, Message> = stack![settings_root, self.corners_overlay()]
+        // Botón volver / guardar circular en la esquina inferior derecha, con
+        // exactamente el mismo estilo, tamaño y posición que la rueda dentada.
+        let back_button = floating_icon_button(Icon::Back, Message::SettingsSaveAndClose);
+
+        let back_layer: Element<'_, Message> = container(
+            column![
+                Space::new().height(Length::Fill),
+                row![Space::new().width(Length::Fill), back_button],
+            ]
+            .width(Length::Fill)
+            .height(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding(Padding {
+            top: 0.0,
+            right: ACTION_BUTTON_MARGIN,
+            bottom: ACTION_BUTTON_MARGIN,
+            left: 0.0,
+        })
+        .into();
+
+        // Capas del menú contextual SIEMPRE presentes en la misma posición del
+        // `stack`. Antes se envolvía `root` en otro `stack` al abrir el menú, lo
+        // que cambiaba el tipo/posición del hijo 0 y destruía el `Tree` del
+        // `scrollable` (reiniciando el scroll a 0 y el estado de los editores).
+        let (backdrop_inner, menu_inner): (Element<'_, Message>, Element<'_, Message>) =
+            if let Some((field, mx, my)) = self.settings_menu {
+                let menu_w = 170.0;
+                let menu_h = 90.0;
+                let x = mx.clamp(10.0, (self.window_w - menu_w - 10.0).max(10.0));
+                let y = my.clamp(10.0, (self.window_h - menu_h - 10.0).max(10.0));
+
+                let menu = container(
+                    column![
+                        button(text("Pegar").size(15))
+                            .width(Length::Fill)
+                            .padding([8, 12])
+                            .style(context_menu_item_button)
+                            .on_press(Message::SettingsFieldPaste(field)),
+                        button(text("Copiar").size(15))
+                            .width(Length::Fill)
+                            .padding([8, 12])
+                            .style(context_menu_item_button)
+                            .on_press(Message::SettingsFieldCopy(field)),
+                    ]
+                    .spacing(4),
+                )
+                .padding(6)
+                .width(Length::Fixed(menu_w))
+                .style(context_menu_container);
+
+                let backdrop = mouse_area(
+                    container(Space::new().width(Length::Fill).height(Length::Fill))
+                        .width(Length::Fill)
+                        .height(Length::Fill),
+                )
+                .on_press(Message::CloseSettingsFieldMenu)
+                .on_right_press(Message::CloseSettingsFieldMenu);
+
+                let positioned_menu = column![
+                    Space::new().height(Length::Fixed(y)),
+                    row![
+                        Space::new().width(Length::Fixed(x)),
+                        menu,
+                        Space::new().width(Length::Fill),
+                    ],
+                    Space::new().height(Length::Fill),
+                ]
+                .width(Length::Fill)
+                .height(Length::Fill);
+
+                (backdrop.into(), positioned_menu.into())
+            } else {
+                (
+                    Space::new().width(Length::Fill).height(Length::Fill).into(),
+                    Space::new().width(Length::Fill).height(Length::Fill).into(),
+                )
+            };
+
+        let backdrop_layer: Element<'_, Message> = container(backdrop_inner)
             .width(Length::Fill)
             .height(Length::Fill)
             .into();
 
-        if let Some((field, mx, my)) = self.settings_menu {
-            let menu_w = 170.0;
-            let menu_h = 90.0;
-            let x = mx.clamp(10.0, (self.window_w - menu_w - 10.0).max(10.0));
-            let y = my.clamp(10.0, (self.window_h - menu_h - 10.0).max(10.0));
-
-            let menu = container(
-                column![
-                    button(text("Pegar").size(15))
-                        .width(Length::Fill)
-                        .padding([8, 12])
-                        .style(context_menu_item_button)
-                        .on_press(Message::SettingsFieldPaste(field)),
-                    button(text("Copiar").size(15))
-                        .width(Length::Fill)
-                        .padding([8, 12])
-                        .style(context_menu_item_button)
-                        .on_press(Message::SettingsFieldCopy(field)),
-                ]
-                .spacing(4),
-            )
-            .padding(6)
-            .width(Length::Fixed(menu_w))
-            .style(context_menu_container);
-
-            let backdrop = mouse_area(
-                container(Space::new().width(Length::Fill).height(Length::Fill))
-                    .width(Length::Fill)
-                    .height(Length::Fill),
-            )
-            .on_press(Message::CloseSettingsFieldMenu)
-            .on_right_press(Message::CloseSettingsFieldMenu);
-
-            let menu_layer = column![
-                Space::new().height(Length::Fixed(y)),
-                row![
-                    Space::new().width(Length::Fixed(x)),
-                    menu,
-                    Space::new().width(Length::Fill),
-                ],
-                Space::new().height(Length::Fill),
-            ]
+        let menu_layer: Element<'_, Message> = container(menu_inner)
             .width(Length::Fill)
-            .height(Length::Fill);
+            .height(Length::Fill)
+            .into();
 
-            root = stack![root, backdrop, menu_layer]
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into();
-        }
-
-        root
+        stack![
+            settings_root,
+            self.corners_overlay(),
+            back_layer,
+            backdrop_layer,
+            menu_layer,
+        ]
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
     }
 
     fn settings_field_widget(&self, field: SettingsField) -> Element<'_, Message> {
         let masked = field == SettingsField::ApiKey && !self.show_api_key;
-        let editor = text_editor(self.settings_field_content(field))
+        let disabled = self.is_field_disabled(field);
+        let stars = if masked {
+            "*".repeat(self.api_key_editor.text().chars().count())
+        } else {
+            String::new()
+        };
+
+        let base = text_editor(self.settings_field_content(field))
             .id(field.widget_id())
-            .on_action(move |action| Message::SettingsFieldAction { field, action })
             .style(move |theme, status| settings_editor_style(masked, theme, status))
             .size(14)
-            .padding([10, 12])
+            .padding([6, 14])
             .wrapping(iced::widget::text::Wrapping::None)
-            .height(Length::Fixed(46.0));
+            .height(Length::Fixed(SETTINGS_FIELD_HEIGHT));
+
+        let editor = if disabled {
+            base.placeholder("No requerido para Google Translate v2")
+        } else {
+            base.on_action(move |action| Message::SettingsFieldAction { field, action })
+        };
 
         let field_element: Element<'_, Message> = if masked {
-            let stars = "*".repeat(self.settings_draft.ai.api_key.chars().count());
             let overlay = container(text(stars).size(14).color(TEXT_PRIMARY))
                 .width(Length::Fill)
-                .height(Length::Fixed(46.0))
-                .padding([10, 12]);
+                .height(Length::Fixed(SETTINGS_FIELD_HEIGHT))
+                .padding([6, 14]);
             stack![editor, overlay]
                 .width(Length::Fill)
-                .height(Length::Fixed(46.0))
+                .height(Length::Fixed(SETTINGS_FIELD_HEIGHT))
                 .into()
         } else {
             editor.into()
         };
 
+        // El foco al hacer clic izquierdo lo gestiona el propio `text_editor`;
+        // no envolvemos con `.on_press` ni lanzamos `operation::focus` para
+        // evitar auto-scrolls del `scrollable` contenedor.
         mouse_area(field_element)
-            .on_press(Message::SettingsFieldFocus(field))
             .on_right_press(Message::SettingsFieldMenu(field))
             .into()
     }
 
     fn settings_content(&self) -> Element<'_, Message> {
-        let make_option =
-            |label: &'static str, selected: bool, message: Message| -> Element<'_, Message> {
-                button(text(label).size(14))
-                    .width(Length::Fill)
-                    .padding([8, 10])
-                    .style(option_button(selected))
-                    .on_press(message)
-                    .into()
-            };
+        let toolbar_button = |label: &'static str,
+                             enabled: bool,
+                             message: Message|
+         -> Element<'_, Message> {
+            let btn = button(text(label).size(13))
+                .padding([4, 12])
+                .style(option_button(false));
+            if enabled {
+                btn.on_press(message).into()
+            } else {
+                btn.into()
+            }
+        };
 
-        let mode = self.settings_draft.mode;
-        let mode_row = row![
-            make_option(
-                "Solo IA",
-                mode == TranslationMode::AiOnly,
-                Message::SettingsMode(TranslationMode::AiOnly),
-            ),
-            make_option(
-                "Solo Argos",
-                mode == TranslationMode::ArgosOnly,
-                Message::SettingsMode(TranslationMode::ArgosOnly),
-            ),
-            make_option(
-                "IA + Argos",
-                mode == TranslationMode::AiWithArgosFallback,
-                Message::SettingsMode(TranslationMode::AiWithArgosFallback),
-            ),
-        ]
-        .spacing(8)
-        .width(Length::Fill);
+        let field_label = |label: &'static str| text(label).size(12).color(TEXT_SECONDARY);
 
-        let mode_section = column![
-            text("Motor").size(13).color(TEXT_SECONDARY),
-            mode_row,
-        ]
-        .spacing(8)
-        .width(Length::Fill);
+        // --- Sección 1: Proveedores Preconfigurados ---
+        let add_button = toolbar_button("+ Agregar", true, Message::SettingsAddCustom);
+        let delete_selected_button = toolbar_button(
+            "Eliminar",
+            self.editing_index.is_some(),
+            Message::SettingsDeleteProvider,
+        );
 
-        let format = self.settings_draft.ai.format;
-        let provider_grid = column![
-            row![
-                make_option(
-                    ProviderFormat::OpenAi.label(),
-                    format == ProviderFormat::OpenAi,
-                    Message::SettingsFormat(ProviderFormat::OpenAi),
-                ),
-                make_option(
-                    ProviderFormat::Anthropic.label(),
-                    format == ProviderFormat::Anthropic,
-                    Message::SettingsFormat(ProviderFormat::Anthropic),
-                ),
-            ]
-            .spacing(8)
-            .width(Length::Fill),
-            row![
-                make_option(
-                    ProviderFormat::Gemini.label(),
-                    format == ProviderFormat::Gemini,
-                    Message::SettingsFormat(ProviderFormat::Gemini),
-                ),
-                make_option(
-                    ProviderFormat::Ollama.label(),
-                    format == ProviderFormat::Ollama,
-                    Message::SettingsFormat(ProviderFormat::Ollama),
-                ),
-            ]
-            .spacing(8)
-            .width(Length::Fill),
-            row![
-                make_option(
-                    ProviderFormat::Custom.label(),
-                    format == ProviderFormat::Custom,
-                    Message::SettingsFormat(ProviderFormat::Custom),
-                ),
-                Space::new().width(Length::Fill),
-            ]
-            .spacing(8)
-            .width(Length::Fill),
-        ]
-        .spacing(8)
-        .width(Length::Fill);
-
-        let provider_section = column![
-            text("Proveedor").size(13).color(TEXT_SECONDARY),
-            provider_grid,
-        ]
-        .spacing(8)
-        .width(Length::Fill);
-
-        let url_field = column![
-            text("URL").size(13).color(TEXT_SECONDARY),
-            self.settings_field_widget(SettingsField::Url),
+        let section1_header = row![
+            text("Proveedores Preconfigurados").size(24.0).color(TEXT_PRIMARY),
+            Space::new().width(Length::Fill),
+            add_button,
+            delete_selected_button,
         ]
         .spacing(6)
+        .align_y(Alignment::Center);
+
+        const CARDS_PER_ROW: usize = 4;
+        let mut cards_grid = column![].spacing(6).width(Length::Fill);
+        if self.settings_draft.providers.is_empty() {
+            cards_grid = cards_grid.push(
+                text("No hay proveedores en la lista. Pulsa «+ Agregar» para crear uno.")
+                    .size(13)
+                    .color(TEXT_SECONDARY),
+            );
+        } else {
+            let mut index = 0usize;
+            for chunk in self.settings_draft.providers.chunks(CARDS_PER_ROW) {
+                let mut r = row![].spacing(6).width(Length::Fill);
+                for profile in chunk {
+                    r = r.push(provider_card(
+                        profile,
+                        index,
+                        self.editing_index == Some(index),
+                        profile.name == self.settings_draft.active_provider,
+                    ));
+                    index += 1;
+                }
+                for _ in chunk.len()..CARDS_PER_ROW {
+                    r = r.push(container(Space::new()).width(Length::FillPortion(1)));
+                }
+                cards_grid = cards_grid.push(r);
+            }
+        }
+
+        let section1 = bubble(column![section1_header, cards_grid].spacing(8));
+
+        // --- Sección 2: Parámetros del Proveedor ---
+        let mut format_row = row![].spacing(6).width(Length::Fill);
+        for format in ProviderFormat::ALL {
+            format_row = format_row.push(
+                button(text(format.label()).size(13))
+                    .width(Length::Fill)
+                    .padding([5, 12])
+                    .style(option_button(self.form_profile.format == format))
+                    .on_press(Message::SettingsFormat(format)),
+            );
+        }
+
+        let name_field = column![
+            field_label("Nombre del perfil"),
+            self.settings_field_widget(SettingsField::Name),
+        ]
+        .spacing(3)
+        .width(Length::Fill);
+
+        let format_field = column![field_label("Tipo / Formato de API"), format_row]
+            .spacing(4)
+            .width(Length::Fill);
+
+        let url_field = column![
+            field_label("URL"),
+            self.settings_field_widget(SettingsField::Url),
+        ]
+        .spacing(3)
         .width(Length::Fill);
 
         let api_key_field = column![
-            text("API Key").size(13).color(TEXT_SECONDARY),
+            field_label("API Key"),
             row![
                 self.settings_field_widget(SettingsField::ApiKey),
                 button(text(if self.show_api_key { "Ocultar" } else { "Mostrar" }).size(13))
-                    .padding([10, 12])
+                    .height(Length::Fixed(SETTINGS_FIELD_HEIGHT))
+                    .padding(Padding {
+                        top: 0.0,
+                        right: 10.0,
+                        bottom: 0.0,
+                        left: 10.0,
+                    })
                     .style(bubble_button)
                     .on_press(Message::SettingsToggleShowApiKey),
+                button(
+                    container(make_icon(Icon::Paste, TEXT_SECONDARY, 18.0))
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .center_x(Length::Fill)
+                        .center_y(Length::Fill),
+                )
+                .padding(0)
+                .width(Length::Fixed(SETTINGS_FIELD_HEIGHT))
+                .height(Length::Fixed(SETTINGS_FIELD_HEIGHT))
+                .style(bubble_button)
+                .on_press(Message::SettingsFieldPaste(SettingsField::ApiKey)),
             ]
-            .spacing(8)
+            .spacing(6)
             .align_y(Alignment::Center),
         ]
-        .spacing(6)
+        .spacing(3)
         .width(Length::Fill);
 
         let model_field = column![
-            text("Modelo").size(13).color(TEXT_SECONDARY),
+            field_label("Modelo"),
             self.settings_field_widget(SettingsField::Model),
         ]
-        .spacing(6)
+        .spacing(3)
         .width(Length::Fill);
 
-        let lang_button = |option: argos::LanguageOption| -> Element<'_, Message> {
-            let installed = self.argos_status.as_ref().is_some_and(|status| {
-                status
-                    .installed_languages
-                    .iter()
-                    .any(|lang| lang == option.code)
-            });
-            let downloading = self
-                .argos_installing_languages
-                .iter()
-                .any(|lang| lang == option.code);
-            let removing = self.argos_removing_language.as_deref() == Some(option.code);
-            let indicator = if downloading {
-                "Descargando..."
-            } else if removing {
-                "Eliminando..."
-            } else if installed {
-                "✓"
-            } else {
-                ""
-            };
-            let active = installed || downloading || removing;
+        let save_profile_button = button(text("Guardar").size(13))
+            .padding([5, 14])
+            .style(bubble_button)
+            .on_press(Message::SettingsSaveProfile);
 
-            button(
-                row![
-                    text(option.label).size(14),
-                    Space::new().width(Length::Fill),
-                    text(indicator).size(12).color(if active {
-                        Color::WHITE
-                    } else {
-                        TEXT_SECONDARY
-                    }),
-                ]
-                .align_y(Alignment::Center)
-                .width(Length::Fill),
-            )
-            .width(Length::Fill)
-            .padding([8, 10])
-            .style(option_button(active))
-            .on_press(Message::ArgosToggleLanguage(option.code.to_string()))
-            .into()
-        };
+        let delete_profile_button = toolbar_button(
+            "Eliminar",
+            self.editing_index.is_some(),
+            Message::SettingsDeleteProvider,
+        );
 
-        let language_grid = column![
-            row![
-                lang_button(argos::SUPPORTED_LANGUAGES[0]),
-                lang_button(argos::SUPPORTED_LANGUAGES[1]),
+        let mut notice_or_space: Element<'_, Message> = Space::new().width(Length::Fill).into();
+        if let Some(notice) = &self.settings_notice {
+            notice_or_space = row![
+                Space::new().width(Length::Fill),
+                text(notice.clone()).size(12).color(TEXT_SECONDARY),
             ]
-            .spacing(8)
-            .width(Length::Fill),
-            row![
-                lang_button(argos::SUPPORTED_LANGUAGES[2]),
-                lang_button(argos::SUPPORTED_LANGUAGES[3]),
-            ]
-            .spacing(8)
-            .width(Length::Fill),
-            row![
-                lang_button(argos::SUPPORTED_LANGUAGES[4]),
-                lang_button(argos::SUPPORTED_LANGUAGES[5]),
-            ]
-            .spacing(8)
-            .width(Length::Fill),
-            row![
-                lang_button(argos::SUPPORTED_LANGUAGES[6]),
-                lang_button(argos::SUPPORTED_LANGUAGES[7]),
-            ]
-            .spacing(8)
-            .width(Length::Fill),
+            .align_y(Alignment::Center)
+            .into();
+        }
+
+        let form_actions = row![
+            save_profile_button,
+            delete_profile_button,
+            notice_or_space,
         ]
         .spacing(8)
-        .width(Length::Fill);
+        .align_y(Alignment::Center);
 
-        let mut argos_column = column![
-            text("Respaldo Offline").size(14).color(TEXT_PRIMARY),
-            language_grid,
-        ]
-        .spacing(10)
-        .width(Length::Fill);
-        if let Some(notice) = &self.argos_notice {
-            argos_column = argos_column.push(text(notice).size(12).color(
-                if notice == "Error" {
-                    ERROR_COLOR
-                } else {
-                    TEXT_SECONDARY
-                },
-            ));
-        }
-        let argos_bubble = bubble(argos_column);
-
-        let mut content = column![
-            mode_section,
-            provider_section,
+        let mut section2_col = column![
+            text("Parámetros del Proveedor").size(24.0).color(TEXT_PRIMARY),
+            name_field,
+            format_field,
             url_field,
             api_key_field,
             model_field,
-            argos_bubble,
         ]
-        .spacing(14)
+        .spacing(7)
         .width(Length::Fill);
 
         if let Some(error) = &self.settings_error {
-            content = content.push(bubble(text(error).size(13).color(ERROR_COLOR)));
+            section2_col = section2_col.push(text(error.clone()).size(12).color(ERROR_COLOR));
         }
+        section2_col = section2_col.push(form_actions);
 
-        content.into()
+        column![section1, bubble(section2_col)]
+            .spacing(10)
+            .width(Length::Fill)
+            .into()
     }
 
     fn top_bar(&self) -> Element<'_, Message> {
@@ -1194,7 +1228,9 @@ impl TranslatorApp {
     }
 
     fn window_controls(&self) -> Element<'_, Message> {
-        let make_win_btn = |icon: Icon, color: Color, size: f32, msg: Message| {
+        // Los 3 botones comparten exactamente diámetro, radio de borde, fondo,
+        // grosor de contorno y tamaño de icono (–, □, ×).
+        let make_win_btn = |icon: Icon, color: iced::Color, size: f32, msg: Message| {
             button(
                 container(make_icon(icon, color, size))
                     .width(Length::Fill)
@@ -1203,8 +1239,8 @@ impl TranslatorApp {
                     .center_y(Length::Fill),
             )
             .padding(0)
-            .width(Length::Fixed(38.0))
-            .height(Length::Fixed(38.0))
+            .width(Length::Fixed(WINDOW_BUTTON_SIZE))
+            .height(Length::Fixed(WINDOW_BUTTON_SIZE))
             .style(round_floating_button)
             .on_press(msg)
         };
@@ -1233,193 +1269,110 @@ impl TranslatorApp {
             })
             .font(iced::Font::MONOSPACE)
             .size(20)
-            .padding([10, 14])
+            .padding(Padding {
+                top: 10.0,
+                // Reserva 15 px entre el texto y la columna de botones, más el
+                // diámetro de los botones y 15 px hasta el borde derecho.
+                right: if side == Side::Right {
+                    ACTION_BUTTON_MARGIN * 2.0 + ACTION_BUTTON_SIZE - ROOT_PADDING
+                } else {
+                    14.0
+                },
+                bottom: 10.0,
+                left: 14.0,
+            })
             .height(Length::Fill);
 
-        // Igual que ClassicNotes: mouse_area alrededor del editor para el menú
-        // contextual de clic derecho, sin interferir con la selección con ratón.
         let editor_zone = mouse_area(editor)
             .on_press(Message::FocusEditor(side))
             .on_right_press(Message::OpenContextMenu { side });
 
-        let make_btn = |icon: Icon, size: f32, msg: Message| {
-            button(
-                container(make_icon(icon, TEXT_PRIMARY, size))
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .center_x(Length::Fill)
-                    .center_y(Length::Fill),
-            )
-            .padding(0)
-            .width(Length::Fixed(54.0))
-            .height(Length::Fixed(54.0))
-            .style(round_floating_button)
-            .on_press(msg)
-        };
-
-        let controls = row![
-            make_btn(Icon::Clear, 24.0, Message::Clear),
-            make_btn(Icon::Copy, 24.0, Message::Copy(side)),
-            make_btn(Icon::Paste, 24.0, Message::Paste(side)),
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center);
-
-        let controls_row = container(controls)
-            .width(Length::Fill)
-            .align_x(Alignment::Center)
-            .padding(Padding {
-                top: 0.0,
-                right: 0.0,
-                bottom: 10.0,
-                left: 0.0,
-            });
-
-        container(column![editor_zone, controls_row].width(Length::Fill).height(Length::Fill))
+        container(editor_zone)
             .width(Length::FillPortion(1))
             .height(Length::Fill)
             .style(buffer_panel)
             .into()
     }
 
-    fn active_argos_mode(&self) -> TranslationMode {
-        if self.settings_open {
-            self.settings_draft.mode
-        } else {
-            self.config.mode
+    fn is_field_disabled(&self, field: SettingsField) -> bool {
+        field == SettingsField::Model
+            && self.form_profile.format == ProviderFormat::GoogleTranslate
+    }
+
+    /// Restaura el offset vertical guardado del `scrollable` de ajustes para que
+    /// ninguna reconstrucción del árbol o enfoque cambie la posición de scroll.
+    fn preserve_settings_scroll(&self) -> Task<Message> {
+        iced::widget::operation::scroll_to(
+            self.settings_scroll_id.clone(),
+            iced::widget::scrollable::AbsoluteOffset {
+                x: None,
+                y: Some(self.settings_scroll_offset),
+            },
+        )
+    }
+
+    fn load_form(&mut self, profile: &ProviderProfile) {
+        self.name_editor = text_editor::Content::with_text(&profile.name);
+        self.url_editor = text_editor::Content::with_text(&profile.base_url);
+        self.api_key_editor = text_editor::Content::with_text(&profile.api_key);
+        self.model_editor = text_editor::Content::with_text(&profile.model);
+        self.form_profile = profile.clone();
+    }
+
+    fn select_profile_index(&mut self, index: usize) {
+        if let Some(profile) = self.settings_draft.providers.get(index).cloned() {
+            self.editing_index = Some(index);
+            self.load_form(&profile);
         }
     }
 
-    fn argos_needs_initial_base(&self) -> bool {
-        uses_argos(self.active_argos_mode())
-            && !self.argos_auto_attempted
-            && self.argos_active_job.is_none()
-            && self.argos_queue.is_empty()
-            && self.argos_installing_languages.is_empty()
-            && self
-                .argos_status
-                .as_ref()
-                .is_some_and(|status| status.installed_pairs.is_empty())
-    }
+    fn upsert_form_into_draft(&mut self) -> Result<usize, String> {
+        let profile = self.form_profile.normalized();
+        profile.validate()?;
 
-    fn argos_installed_languages(&self) -> Vec<String> {
-        self.argos_status
-            .as_ref()
-            .map(|status| status.installed_languages.clone())
-            .unwrap_or_default()
-    }
+        if self
+            .settings_draft
+            .providers
+            .iter()
+            .enumerate()
+            .any(|(i, existing)| Some(i) != self.editing_index && existing.name == profile.name)
+        {
+            return Err(format!(
+                "Ya existe otro perfil llamado '{}'; usa un nombre distinto",
+                profile.name
+            ));
+        }
 
-    fn start_initial_base_install(&mut self) -> Task<Message> {
-        for code in ["en", "es"] {
-            if !self
-                .argos_installing_languages
-                .iter()
-                .any(|lang| lang == code)
-            {
-                self.argos_installing_languages.push(code.to_string());
+        let index = match self.editing_index.filter(|&i| i < self.settings_draft.providers.len()) {
+            Some(i) => {
+                self.settings_draft.providers[i] = profile.clone();
+                i
             }
-        }
-        self.argos_queue.push_back(ArgosJob::InstallBase);
-        self.start_next_argos_job()
-    }
-
-    fn enqueue_install_language(&mut self, lang: String) -> Task<Message> {
-        let installed = self.argos_installed_languages();
-        let base_needed = installed.is_empty()
-            && !self
-                .argos_installing_languages
-                .iter()
-                .any(|item| item == "en" || item == "es")
-            && !self
-                .argos_queue
-                .iter()
-                .any(|job| matches!(job, ArgosJob::InstallBase));
-
-        if base_needed {
-            for code in ["en", "es"] {
-                if !self
-                    .argos_installing_languages
-                    .iter()
-                    .any(|item| item == code)
-                {
-                    self.argos_installing_languages.push(code.to_string());
-                }
+            None => {
+                self.settings_draft.providers.push(profile.clone());
+                self.settings_draft.providers.len() - 1
             }
-            self.argos_queue.push_back(ArgosJob::InstallBase);
-        }
-
-        let covered_by_base =
-            installed.is_empty() && (lang == "en" || lang == "es");
-        if !covered_by_base && !self.argos_installing_languages.contains(&lang) {
-            self.argos_installing_languages.push(lang.clone());
-            self.argos_queue.push_back(ArgosJob::InstallLanguage(lang));
-        }
-
-        self.start_next_argos_job()
-    }
-
-    fn start_next_argos_job(&mut self) -> Task<Message> {
-        if self.argos_active_job.is_some() {
-            return Task::none();
-        }
-        let Some(job) = self.argos_queue.pop_front() else {
-            return Task::none();
         };
-        self.argos_active_job = Some(job.clone());
-        let existing = self.argos_installed_languages();
-        let message_job = job.clone();
 
-        match job {
-            ArgosJob::InstallBase => Task::perform(
-                argos::install_language("es", &[]),
-                move |result| Message::ArgosJobFinished {
-                    job: message_job,
-                    result,
-                },
-            ),
-            ArgosJob::InstallLanguage(lang) => {
-                let lang_to_install = lang.clone();
-                let existing_languages = existing.clone();
-                Task::perform(
-                    async move {
-                        argos::install_language(&lang_to_install, &existing_languages).await
-                    },
-                    move |result| Message::ArgosJobFinished {
-                        job: message_job,
-                        result,
-                    },
-                )
-            }
-            ArgosJob::UninstallLanguage(lang) => {
-                let lang_to_remove = lang.clone();
-                Task::perform(
-                    async move { argos::uninstall_language(&lang_to_remove).await },
-                    move |result| Message::ArgosJobFinished {
-                        job: message_job,
-                        result,
-                    },
-                )
-            }
-        }
+        self.settings_draft.active_provider = profile.name;
+        Ok(index)
     }
 
-    fn set_argos_notice(&mut self, text: impl Into<String>) -> Task<Message> {
-        let text = text.into();
-        self.argos_notice = Some(text.clone());
-        Task::perform(tokio::time::sleep(Duration::from_secs(3)), move |_| {
-            Message::ArgosClearNotice(text)
+    fn persist_draft(&mut self) -> Result<(), String> {
+        let normalized = self.settings_draft.normalized();
+        normalized.save().map(|path| {
+            eprintln!(
+                "[traductor] configuración guardada en {}",
+                path.display()
+            );
+            self.settings_draft = normalized.clone();
+            self.config = normalized;
         })
-    }
-
-    fn reset_settings_fields(&mut self) {
-        let ai = self.settings_draft.ai.clone();
-        self.url_editor = text_editor::Content::with_text(&ai.base_url);
-        self.api_key_editor = text_editor::Content::with_text(&ai.api_key);
-        self.model_editor = text_editor::Content::with_text(&ai.model);
     }
 
     fn settings_field_content(&self, field: SettingsField) -> &text_editor::Content {
         match field {
+            SettingsField::Name => &self.name_editor,
             SettingsField::Url => &self.url_editor,
             SettingsField::ApiKey => &self.api_key_editor,
             SettingsField::Model => &self.model_editor,
@@ -1431,21 +1384,26 @@ impl TranslatorApp {
         field: SettingsField,
     ) -> &mut text_editor::Content {
         match field {
+            SettingsField::Name => &mut self.name_editor,
             SettingsField::Url => &mut self.url_editor,
             SettingsField::ApiKey => &mut self.api_key_editor,
             SettingsField::Model => &mut self.model_editor,
         }
     }
 
-    fn sync_draft_from_field(&mut self, field: SettingsField) {
+    fn sync_form_from_field(&mut self, field: SettingsField) {
         match field {
-            SettingsField::Url => self.settings_draft.ai.base_url = self.url_editor.text(),
-            SettingsField::ApiKey => self.settings_draft.ai.api_key = self.api_key_editor.text(),
-            SettingsField::Model => self.settings_draft.ai.model = self.model_editor.text(),
+            SettingsField::Name => self.form_profile.name = self.name_editor.text(),
+            SettingsField::Url => self.form_profile.base_url = self.url_editor.text(),
+            SettingsField::ApiKey => self.form_profile.api_key = self.api_key_editor.text(),
+            SettingsField::Model => self.form_profile.model = self.model_editor.text(),
         }
     }
 
     fn paste_settings_field(&mut self, field: SettingsField) -> Task<Message> {
+        if self.is_field_disabled(field) {
+            return Task::none();
+        }
         if let Some(clip) = read_wayland_clip(false) {
             self.apply_settings_paste(field, clip);
             Task::none()
@@ -1455,13 +1413,17 @@ impl TranslatorApp {
     }
 
     fn apply_settings_paste(&mut self, field: SettingsField, text: String) {
+        if self.is_field_disabled(field) {
+            return;
+        }
         let text = sanitize_single_line(&text);
         self.settings_error = None;
+        self.settings_notice = None;
         self.settings_field_content_mut(field)
             .perform(text_editor::Action::Edit(text_editor::Edit::Paste(
                 Arc::new(text),
             )));
-        self.sync_draft_from_field(field);
+        self.sync_form_from_field(field);
     }
 
     fn editor(&self, side: Side) -> &text_editor::Content {
@@ -1520,6 +1482,8 @@ impl TranslatorApp {
     fn on_text_changed(&mut self, side: Side, immediate: bool) -> Task<Message> {
         let text = self.editor_text(side);
         self.invalidate();
+        self.last_source = side;
+        self.last_target = side.other();
 
         if text.trim().is_empty() {
             self.replace_editor(side.other(), "");
@@ -1565,16 +1529,63 @@ impl TranslatorApp {
     }
 }
 
-fn uses_argos(mode: TranslationMode) -> bool {
-    matches!(
-        mode,
-        TranslationMode::ArgosOnly | TranslationMode::AiWithArgosFallback
-    )
+fn provider_card<'a>(
+    profile: &'a ProviderProfile,
+    index: usize,
+    selected: bool,
+    active: bool,
+) -> Element<'a, Message> {
+    let marker = if active { "●" } else { "" };
+    let top_row = row![
+        text(profile.name.clone()).size(13),
+        Space::new().width(Length::Fill),
+        text(marker).size(9).color(TEXT_SECONDARY),
+    ]
+    .spacing(4)
+    .align_y(Alignment::Center)
+    .width(Length::Fill);
+
+    let content = column![top_row, text(profile.format.label()).size(10).color(TEXT_SECONDARY)]
+        .spacing(1)
+        .width(Length::Fill);
+
+    let card = button(content)
+        .width(Length::FillPortion(1))
+        .padding([5, 14])
+        .style(option_button(selected))
+        .on_press(Message::SettingsSelectProvider(index));
+
+    card.into()
 }
 
-fn pair_involves_language(pair: &str, lang: &str) -> bool {
-    pair.split_once(':')
-        .is_some_and(|(from, to)| from == lang || to == lang)
+fn unique_name(existing: &[ProviderProfile], base: &str) -> String {
+    if !existing.iter().any(|p| p.name == base) {
+        return base.to_string();
+    }
+    let mut counter = 2;
+    loop {
+        let candidate = format!("{} {}", base, counter);
+        if !existing.iter().any(|p| p.name == candidate) {
+            return candidate;
+        }
+        counter += 1;
+    }
+}
+
+fn floating_icon_button(icon: Icon, msg: Message) -> Element<'static, Message> {
+    button(
+        container(make_icon(icon, TEXT_PRIMARY, 24.0))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill),
+    )
+    .padding(0)
+    .width(Length::Fixed(ACTION_BUTTON_SIZE))
+    .height(Length::Fixed(ACTION_BUTTON_SIZE))
+    .style(round_floating_button)
+    .on_press(msg)
+    .into()
 }
 
 fn sanitize_single_line(text: &str) -> String {
@@ -1587,10 +1598,10 @@ fn bubble<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> 
     container(content)
         .width(Length::Fill)
         .padding(Padding {
-            top: 10.0,
-            right: 14.0,
-            bottom: 10.0,
-            left: 14.0,
+            top: 8.0,
+            right: 12.0,
+            bottom: 8.0,
+            left: 12.0,
         })
         .style(bubble_container)
         .into()

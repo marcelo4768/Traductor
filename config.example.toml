@@ -1,28 +1,51 @@
-# Configuración de proveedores IA con fallback automático.
-# Se prueban en el orden indicado; si uno falla o no tiene clave, se usa el siguiente.
-providers = ["groq", "nvidia", "openrouter", "argos"]
+# Ejemplo de configuración del Traductor (formato TOML actual).
+# Copia este archivo como config.toml junto al binario (o en el directorio de trabajo)
+# y rellena las claves `api_key` de los proveedores que vayas a usar.
+# También puedes editarlo todo desde la pantalla de Ajustes de la aplicación.
 
-# Opcional: sobrescribe el prompt del sistema (por defecto es el estricto ES <-> IN).
-# system_prompt = "..."
+# Nombre del perfil activo (debe coincidir con el `name` de un [[providers]]).
+active_provider = "Groq"
 
-[groq]
-enabled = true
+# Opcional: sobrescribe el prompt del sistema (por defecto traduce ES <-> EN).
+# system_prompt = "Traduce fielmente del español al inglés y viceversa."
+
+[[providers]]
+name = "Groq"
+format = "openai"
+base_url = "https://api.groq.com/openai/v1"
 api_key = ""
 model = "llama-3.3-70b-versatile"
-base_url = "https://api.groq.com/openai/v1"
 
-[nvidia]
-enabled = true
+[[providers]]
+name = "OpenAI"
+format = "openai"
+base_url = "https://api.openai.com/v1"
 api_key = ""
-model = "meta/llama-4-maverick-17b-128e-instruct"
-base_url = "https://integrate.api.nvidia.com/v1"
+model = "gpt-4o-mini"
 
-[openrouter]
-enabled = true
+[[providers]]
+name = "Anthropic"
+format = "anthropic"
+base_url = "https://api.anthropic.com/v1"
 api_key = ""
-model = "meta-llama/llama-3.3-70b-instruct:free"
-base_url = "https://openrouter.ai/api/v1"
+model = "claude-3-5-haiku-latest"
 
-[argos]
-enabled = true
-# Sin model ni base_url: es un proveedor "falso" que dispara el fallback offline.
+[[providers]]
+name = "Google Gemini"
+format = "openai"
+base_url = "https://generativelanguage.googleapis.com/v1beta/openai"
+api_key = ""
+model = "gemini-3.8-flash"
+
+[[providers]]
+name = "Google Translate"
+format = "google_translate"
+base_url = "https://translation.googleapis.com/language/translate/v2"
+api_key = ""
+
+[[providers]]
+name = "Ollama"
+format = "openai"
+base_url = "http://localhost:11434/v1"
+api_key = ""
+model = "llama3.2"

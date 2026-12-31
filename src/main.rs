@@ -4,7 +4,6 @@
 )]
 
 mod app;
-mod argos;
 mod config;
 mod providers;
 mod theme_ui;

@@ -12,6 +12,18 @@ pub const BORDER_SELECTED: Color = Color::from_rgb(0x8a as f32 / 255.0, 0x8f as 
 pub const BUBBLE_BORDER: Color = BORDER_SUBTLE;
 pub const BUBBLE_FOCUS: Color = Color::WHITE;
 
+/// Fondo oscuro sutil de los botones circulares y cápsulas (ClassicNotes).
+pub const BTN_BG: Color = Color::from_rgb(0x24 as f32 / 255.0, 0x2a as f32 / 255.0, 0x34 as f32 / 255.0);
+pub const BTN_BG_HOVER: Color =
+    Color::from_rgb(0x2f as f32 / 255.0, 0x37 as f32 / 255.0, 0x44 as f32 / 255.0);
+pub const BTN_BG_PRESSED: Color =
+    Color::from_rgb(0x35 as f32 / 255.0, 0x3e as f32 / 255.0, 0x4d as f32 / 255.0);
+
+/// Radio muy grande: iced lo limita a `min(ancho, alto) / 2`, lo que produce
+/// círculos perfectos en botones cuadrados y cápsulas/píldoras perfectas en
+/// botones y campos rectangulares.
+pub const PILL_RADIUS: f32 = 1000.0;
+
 pub const TEXT_PRIMARY: Color = Color::from_rgb(0x8a as f32 / 255.0, 0x8f as f32 / 255.0, 0x98 as f32 / 255.0);
 pub const TEXT_SECONDARY: Color = Color::from_rgb(0x9a as f32 / 255.0, 0xa3 as f32 / 255.0, 0xb2 as f32 / 255.0);
 pub const TEXT_HINT: Color = Color { a: 0.55, ..TEXT_PRIMARY };
@@ -76,6 +88,8 @@ pub fn editor_hint_style(_theme: &Theme, _status: text_editor::Status) -> text_e
     }
 }
 
+/// Botón circular ClassicNotes: mismo fondo oscuro sutil, contorno fino de 1 px
+/// y forma circular perfecta. Al pasar el cursor el borde se ilumina.
 pub fn round_floating_button(_theme: &Theme, status: button::Status) -> button::Style {
     let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
     button::Style {
@@ -123,20 +137,29 @@ pub fn settings_editor_style(
     status: text_editor::Status,
 ) -> text_editor::Style {
     let focused = matches!(status, text_editor::Status::Focused { .. });
+    let disabled = matches!(status, text_editor::Status::Disabled);
     text_editor::Style {
         background: Background::Color(Color::TRANSPARENT),
         border: Border {
-            radius: 12.0.into(),
+            // Cápsula: los campos de ajustes tienen altura fija, así que el radio
+            // equivale exactamente a media altura (extremos redondeados).
+            radius: PILL_RADIUS.into(),
             width: 1.0,
-            color: if focused { BUBBLE_FOCUS } else { BUBBLE_BORDER },
+            color: if focused && !disabled {
+                Color::WHITE
+            } else {
+                BORDER_SUBTLE
+            },
         },
-        placeholder: TEXT_SECONDARY,
+        placeholder: if disabled { TEXT_HINT } else { TEXT_SECONDARY },
         value: if masked {
             Color::TRANSPARENT
+        } else if disabled {
+            TEXT_HINT
         } else {
             TEXT_PRIMARY
         },
-        selection: if masked {
+        selection: if masked || disabled {
             Color::TRANSPARENT
         } else {
             Color {
@@ -147,6 +170,8 @@ pub fn settings_editor_style(
     }
 }
 
+/// Botón cápsula/píldora con contorno fino sutil y borde más claro cuando está
+/// seleccionado o resaltado (tarjetas y tipos de proveedor en ajustes).
 pub fn option_button(selected: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_theme, status| {
         let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
@@ -158,12 +183,12 @@ pub fn option_button(selected: bool) -> impl Fn(&Theme, button::Status) -> butto
                 TEXT_PRIMARY
             },
             border: Border {
-                radius: 10.0.into(),
+                radius: PILL_RADIUS.into(),
                 width: 1.0,
                 color: if selected || hovered {
-                    BUBBLE_FOCUS
+                    Color::WHITE
                 } else {
-                    BUBBLE_BORDER
+                    BORDER_SUBTLE
                 },
             },
             ..Default::default()
@@ -177,9 +202,9 @@ pub fn bubble_button(_theme: &Theme, status: button::Status) -> button::Style {
         background: Some(Background::Color(Color::TRANSPARENT)),
         text_color: if hovered { Color::WHITE } else { TEXT_PRIMARY },
         border: Border {
-            radius: 10.0.into(),
+            radius: PILL_RADIUS.into(),
             width: 1.0,
-            color: if hovered { BUBBLE_FOCUS } else { BUBBLE_BORDER },
+            color: if hovered { Color::WHITE } else { BORDER_SUBTLE },
         },
         ..Default::default()
     }
@@ -191,8 +216,8 @@ pub fn bubble_container(_theme: &Theme) -> container::Style {
         text_color: Some(TEXT_PRIMARY),
         border: Border {
             radius: 14.0.into(),
-            width: 1.0,
-            color: BUBBLE_BORDER,
+            width: 0.0,
+            color: Color::TRANSPARENT,
         },
         ..Default::default()
     }
@@ -207,6 +232,7 @@ pub enum Icon {
     Copy,
     Paste,
     Settings,
+    Back,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -329,6 +355,16 @@ impl<Message> canvas::Program<Message> for IconCanvas {
                     let tooth = canvas::Path::line(start, end);
                     frame.stroke(&tooth, tooth_stroke);
                 }
+            }
+            Icon::Back => {
+                let shaft = canvas::Path::line(Point::new(19.0, 12.0), Point::new(5.0, 12.0));
+                let head = canvas::Path::new(|p| {
+                    p.move_to(Point::new(11.0, 6.0));
+                    p.line_to(Point::new(5.0, 12.0));
+                    p.line_to(Point::new(11.0, 18.0));
+                });
+                frame.stroke(&shaft, stroke);
+                frame.stroke(&head, stroke);
             }
         }
 

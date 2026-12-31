@@ -1,4 +1,4 @@
-use crate::config::{AiConfig, ProviderFormat};
+use crate::config::{ProviderFormat, ProviderProfile};
 use reqwest::header::{self, HeaderMap, HeaderValue};
 use reqwest::{Client, Response};
 use serde_json::{json, Value};
@@ -44,13 +44,18 @@ fn auth_header_value(value: &str, label: &str) -> Result<HeaderValue, ProviderEr
         .map_err(|err| ProviderError::new(format!("{} inválido: {:#}", label, err)))
 }
 
-fn endpoint_url(ai: &AiConfig) -> Result<String, ProviderError> {
+fn endpoint_url(ai: &ProviderProfile) -> Result<String, ProviderError> {
     let base = ai.base_url.trim().trim_end_matches('/');
-    let model = ai.model.trim();
 
     if base.is_empty() {
         return Err(ProviderError::new("URL vacía"));
     }
+
+    if ai.format == ProviderFormat::GoogleTranslate {
+        return google_translate_url(ai, base);
+    }
+
+    let model = ai.model.trim();
     if model.is_empty() {
         return Err(ProviderError::new("Modelo vacío"));
     }
@@ -72,31 +77,46 @@ fn endpoint_url(ai: &AiConfig) -> Result<String, ProviderError> {
                 format!("{}/v1/messages", base)
             }
         }
-        ProviderFormat::Gemini => {
-            if base.contains(":streamGenerateContent") {
-                base.to_string()
-            } else if let Some(prefix) = base.strip_suffix(":generateContent") {
-                format!("{}:streamGenerateContent?alt=sse", prefix)
-            } else {
-                let model = model.trim_start_matches("models/");
-                format!("{}/models/{}:streamGenerateContent?alt=sse", base, model)
-            }
-        }
-        ProviderFormat::Ollama => {
-            if base.ends_with("/api/chat") {
-                base.to_string()
-            } else {
-                let root = base.strip_suffix("/v1").unwrap_or(base);
-                format!("{}/api/chat", root)
-            }
-        }
-        ProviderFormat::Custom => base.to_string(),
+        ProviderFormat::GoogleTranslate => unreachable!(),
     };
 
     Ok(url)
 }
 
-fn build_headers(ai: &AiConfig) -> Result<HeaderMap, ProviderError> {
+fn google_translate_url(ai: &ProviderProfile, base: &str) -> Result<String, ProviderError> {
+    let mut url = if base.ends_with("/v2") || base.contains("/translate/v2") {
+        base.to_string()
+    } else if base.ends_with("googleapis.com") {
+        format!("{}/language/translate/v2", base)
+    } else {
+        base.to_string()
+    };
+
+    let key = ai.api_key.trim();
+    if !key.is_empty() && !url.contains("key=") {
+        let sep = if url.contains('?') { '&' } else { '?' };
+        url.push(sep);
+        url.push_str("key=");
+        url.push_str(&percent_encode(key));
+    }
+
+    Ok(url)
+}
+
+fn percent_encode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.as_bytes() {
+        match *byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*byte as char)
+            }
+            other => out.push_str(&format!("%{:02X}", other)),
+        }
+    }
+    out
+}
+
+fn build_headers(ai: &ProviderProfile) -> Result<HeaderMap, ProviderError> {
     let mut headers = HeaderMap::new();
     headers.insert(
         header::CONTENT_TYPE,
@@ -110,7 +130,7 @@ fn build_headers(ai: &AiConfig) -> Result<HeaderMap, ProviderError> {
 
     let key = ai.api_key.trim();
     match ai.format {
-        ProviderFormat::OpenAi | ProviderFormat::Custom | ProviderFormat::Ollama => {
+        ProviderFormat::OpenAi => {
             if !key.is_empty() {
                 headers.insert(
                     header::AUTHORIZATION,
@@ -124,7 +144,7 @@ fn build_headers(ai: &AiConfig) -> Result<HeaderMap, ProviderError> {
                 headers.insert("x-api-key", auth_header_value(key, "API Key")?);
             }
         }
-        ProviderFormat::Gemini => {
+        ProviderFormat::GoogleTranslate => {
             if !key.is_empty() {
                 headers.insert("x-goog-api-key", auth_header_value(key, "API Key")?);
             }
@@ -134,10 +154,53 @@ fn build_headers(ai: &AiConfig) -> Result<HeaderMap, ProviderError> {
     Ok(headers)
 }
 
-fn build_body(ai: &AiConfig, system_prompt: &str, user_text: &str) -> Value {
+/// Detección sencilla Español / Inglés en Rust puro (sin dependencias externas).
+pub fn detect_source_lang(text: &str) -> &'static str {
+    let lower = text.to_lowercase();
+    let mut es_score = 0i32;
+    let mut en_score = 0i32;
+
+    for ch in lower.chars() {
+        match ch {
+            'ñ' | '¿' | '¡' => es_score += 4,
+            'á' | 'é' | 'í' | 'ó' | 'ú' | 'ü' => es_score += 2,
+            _ => {}
+        }
+    }
+
+    const ES_WORDS: &[&str] = &[
+        "el", "la", "los", "las", "de", "que", "y", "en", "un", "una", "es", "por", "para", "con",
+        "no", "se", "como", "más", "hola", "mundo", "gracias", "buenos", "días", "cómo", "estás",
+        "soy", "pero", "porque", "esta", "este", "esto",
+    ];
+    const EN_WORDS: &[&str] = &[
+        "the", "to", "of", "and", "in", "that", "is", "it", "for", "with", "you", "are", "hello",
+        "world", "thanks", "how", "what", "this", "that", "have", "from", "they", "we", "my", "your",
+    ];
+
+    for word in lower.split(|ch: char| !ch.is_alphabetic()) {
+        if word.is_empty() {
+            continue;
+        }
+        if ES_WORDS.contains(&word) {
+            es_score += 2;
+        }
+        if EN_WORDS.contains(&word) {
+            en_score += 2;
+        }
+    }
+
+    if es_score > 0 && es_score >= en_score {
+        "es"
+    } else {
+        "en"
+    }
+}
+
+fn build_body(ai: &ProviderProfile, system_prompt: &str, user_text: &str) -> Value {
     let model = ai.model.trim();
     match ai.format {
-        ProviderFormat::OpenAi | ProviderFormat::Custom => json!({
+        ProviderFormat::OpenAi => json!({
             "model": model,
             "stream": true,
             "temperature": 0.2,
@@ -156,28 +219,16 @@ fn build_body(ai: &AiConfig, system_prompt: &str, user_text: &str) -> Value {
                 { "role": "user", "content": user_text }
             ]
         }),
-        ProviderFormat::Gemini => json!({
-            "system_instruction": {
-                "parts": [{ "text": system_prompt }]
-            },
-            "contents": [
-                { "role": "user", "parts": [{ "text": user_text }] }
-            ],
-            "generationConfig": {
-                "temperature": 0.2
-            }
-        }),
-        ProviderFormat::Ollama => json!({
-            "model": model,
-            "stream": true,
-            "messages": [
-                { "role": "system", "content": system_prompt },
-                { "role": "user", "content": user_text }
-            ],
-            "options": {
-                "temperature": 0.2
-            }
-        }),
+        ProviderFormat::GoogleTranslate => {
+            let source = detect_source_lang(user_text);
+            let target = if source == "es" { "en" } else { "es" };
+            json!({
+                "q": user_text,
+                "source": source,
+                "target": target,
+                "format": "text"
+            })
+        }
     }
 }
 
@@ -208,7 +259,25 @@ fn extract_content(value: &Value) -> Result<Option<&str>, String> {
         }))
 }
 
-fn content_from_value(value: &Value) -> Result<Option<String>, String> {
+fn content_from_value(value: &Value, format: ProviderFormat) -> Result<Option<String>, String> {
+    if format == ProviderFormat::GoogleTranslate {
+        extract_content(value)?;
+        if let Some(translations) = value
+            .pointer("/data/translations")
+            .and_then(Value::as_array)
+        {
+            let mut output = String::new();
+            for item in translations {
+                if let Some(text) = item.get("translatedText").and_then(Value::as_str) {
+                    output.push_str(text);
+                }
+            }
+            if !output.is_empty() {
+                return Ok(Some(decode_html_entities(&output)));
+            }
+        }
+    }
+
     if let Value::Array(items) = value {
         let mut output = String::new();
         for item in items {
@@ -226,13 +295,65 @@ fn content_from_value(value: &Value) -> Result<Option<String>, String> {
     }
 }
 
+/// Decodifica entidades HTML habituales devueltas por Google Translate v2.
+fn decode_html_entities(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(pos) = rest.find('&') {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + 1..];
+        let Some(end) = after.find(';') else {
+            out.push_str(&rest[pos..]);
+            return out;
+        };
+        if end > 12 {
+            out.push('&');
+            rest = after;
+            continue;
+        }
+        let entity = &after[..end];
+        let decoded = match entity {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            "nbsp" => Some(' '),
+            _ => {
+                if let Some(hex) = entity.strip_prefix("&#x").or_else(|| entity.strip_prefix("&#X")) {
+                    u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
+                } else if let Some(num) = entity.strip_prefix('#') {
+                    num.parse::<u32>().ok().and_then(char::from_u32)
+                } else {
+                    None
+                }
+            }
+        };
+        match decoded {
+            Some(ch) => {
+                out.push(ch);
+                rest = &after[end + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 fn cancelled() -> ProviderError {
     ProviderError::new("traducción cancelada")
 }
 
 pub async fn stream_completion<F, Fut>(
     client: &Client,
-    ai: &AiConfig,
+    ai: &ProviderProfile,
     system_prompt: &str,
     user_text: &str,
     cancel: &CancellationToken,
@@ -287,9 +408,8 @@ where
         .and_then(|value| value.to_str().ok())
         .map(str::to_ascii_lowercase)
         .unwrap_or_default();
-    let is_streaming = ai.format == ProviderFormat::Ollama
-        || content_type.contains("text/event-stream")
-        || content_type.contains("ndjson");
+    let is_streaming = ai.format != ProviderFormat::GoogleTranslate
+        && (content_type.contains("text/event-stream") || content_type.contains("ndjson"));
 
     if !is_streaming {
         let body_text = tokio::select! {
@@ -305,7 +425,7 @@ where
                 url, err, body_text
             ),
         })?;
-        match content_from_value(&value) {
+        match content_from_value(&value, ai.format) {
             Ok(Some(content)) if !content.is_empty() => {
                 on_delta(content).await;
                 Ok(())
@@ -450,7 +570,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn stream_line_parser_handles_openai_anthropic_gemini_and_ollama() {
+    fn stream_line_parser_handles_openai_and_anthropic() {
         assert!(matches!(
             parse_stream_line("data: [DONE]\n"),
             StreamLine::Done
@@ -474,16 +594,6 @@ mod tests {
             StreamLine::Delta(text) => assert_eq!(text, "claude"),
             _ => panic!("esperaba contenido Anthropic"),
         }
-        match parse_stream_line(
-            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"gemini\"}]}}]}",
-        ) {
-            StreamLine::Delta(text) => assert_eq!(text, "gemini"),
-            _ => panic!("esperaba contenido Gemini"),
-        }
-        match parse_stream_line("{\"message\":{\"content\":\"ollama\"},\"done\":false}") {
-            StreamLine::Delta(text) => assert_eq!(text, "ollama"),
-            _ => panic!("esperaba contenido Ollama"),
-        }
         match parse_stream_line("data: {\"error\":{\"message\":\"cuota agotada\"}}") {
             StreamLine::Failed(message) => assert_eq!(message, "cuota agotada"),
             _ => panic!("esperaba error del proveedor"),
@@ -492,10 +602,26 @@ mod tests {
 
     #[test]
     fn endpoint_url_adapts_to_provider_format() {
-        let mut ai = AiConfig::default();
+        let mut ai = ProviderProfile::default();
         assert_eq!(
             endpoint_url(&ai).unwrap(),
             "https://api.openai.com/v1/chat/completions"
+        );
+
+        // Google Gemini por endpoint OpenAI-compatible.
+        ai.base_url = "https://generativelanguage.googleapis.com/v1beta/openai".into();
+        ai.model = "gemini-3.8-flash".into();
+        assert_eq!(
+            endpoint_url(&ai).unwrap(),
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+        );
+
+        // Ollama por endpoint OpenAI-compatible.
+        ai.base_url = "http://localhost:11434/v1".into();
+        ai.model = "llama3.2".into();
+        assert_eq!(
+            endpoint_url(&ai).unwrap(),
+            "http://localhost:11434/v1/chat/completions"
         );
 
         ai.format = ProviderFormat::Anthropic;
@@ -504,25 +630,37 @@ mod tests {
             endpoint_url(&ai).unwrap(),
             "https://api.anthropic.com/v1/messages"
         );
+    }
 
-        ai.format = ProviderFormat::Gemini;
-        ai.base_url = "https://generativelanguage.googleapis.com/v1beta".into();
-        ai.model = "gemini-2.0-flash".into();
+    #[test]
+    fn google_translate_endpoint_and_body_without_model() {
+        let mut ai = ProviderProfile::with_format("GT", ProviderFormat::GoogleTranslate);
+        ai.api_key = "AIza test".into();
+        let url = endpoint_url(&ai).unwrap();
         assert_eq!(
-            endpoint_url(&ai).unwrap(),
-            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:streamGenerateContent?alt=sse"
+            url,
+            "https://translation.googleapis.com/language/translate/v2?key=AIza%20test"
         );
+        assert!(build_headers(&ai).unwrap().contains_key("x-goog-api-key"));
 
-        ai.format = ProviderFormat::Ollama;
-        ai.base_url = "http://localhost:11434".into();
-        ai.model = "llama3.2".into();
-        assert_eq!(endpoint_url(&ai).unwrap(), "http://localhost:11434/api/chat");
+        let body = build_body(&ai, "", "Hola mundo");
+        assert_eq!(body.get("source").and_then(Value::as_str), Some("es"));
+        assert_eq!(body.get("target").and_then(Value::as_str), Some("en"));
 
-        ai.format = ProviderFormat::Custom;
-        ai.base_url = "https://example.com/custom/translate".into();
-        assert_eq!(
-            endpoint_url(&ai).unwrap(),
-            "https://example.com/custom/translate"
-        );
+        let body_en = build_body(&ai, "", "Hello world");
+        assert_eq!(body_en.get("source").and_then(Value::as_str), Some("en"));
+        assert_eq!(body_en.get("target").and_then(Value::as_str), Some("es"));
+
+        let response = json!({
+            "data": {
+                "translations": [
+                    { "translatedText": "It&#39;s &quot;fine&quot; &amp; easy" }
+                ]
+            }
+        });
+        let text = content_from_value(&response, ProviderFormat::GoogleTranslate)
+            .unwrap()
+            .unwrap();
+        assert_eq!(text, "It's \"fine\" & easy");
     }
 }
